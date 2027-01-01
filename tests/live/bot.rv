@@ -40,6 +40,26 @@ fn main() -> Result[void] {
         c.done()?
         return c.reply("{f.name} {c.text}")
     })
+    b.job("eslat", fn(c: bot.Ctx[int], text: str) -> Result[void] {
+        if text == "sekin" { os.sleep(1.0) }
+        return c.reply("eslatma {text}")
+    })
+    b.command("keyin", fn(c: bot.Ctx[int]) -> Result[void] {
+        let p = c.args.split(" ")
+        let _ = c.later(p[0].to_int().or_else(0), "eslat", p[1])?
+        return c.reply("yozildi")
+    })
+    b.command("hammaga", fn(c: bot.Ctx[int]) -> Result[void] {
+        var chats: List[int] = []
+        for i in 0..c.args.to_int().or_else(0) { chats.push(1000 + i) }
+        return c.reply("raqam {c.broadcast(chats, "yangilik")?}")
+    })
+    b.command("holat", fn(c: bot.Ctx[int]) -> Result[void] { return c.reply("{c.progress(c.args.to_int().or_else(0))?} {c.blocked(c.args.to_int().or_else(0))?}") })
+    b.rate = os.env("RATE").or_else("25").to_int().or_else(25)
+    match os.env("TICK") {
+        some(_) => { b.every("tik", 1, fn(c: bot.Ctx[int]) -> Result[void] { return c.api.client.run("sendMessage", "\{\"chat_id\":9,\"text\":\"tik\"\}") }) }
+        none => {}
+    }
     b.otherwise(answer)
     return b.run()
 }

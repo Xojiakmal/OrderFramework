@@ -80,6 +80,24 @@ fn Chat[S].update(inout self, kind: str, body: Map[str, json.Json]) -> Result[vo
     self._update += 1
     var u: Map[str, json.Json] = {"update_id": self._update}
     u[kind] = body
+    let text = json.encode(u)
+    return self._watch(fn(b: bot.Bot[S]) -> Result[void] { return b.handle(text) })
+}
+
+// Vaqtni oldinga suradi va shu orada vaqti kelgan ishlarni bajaradi: `t.skip(3600)`.
+fn Chat[S].skip(inout self, seconds: int) -> Result[void] {
+    self.bot.ahead(seconds)
+    return self._watch(fn(b: bot.Bot[S]) -> Result[void] {
+        var x = b
+        // Avval hozirgacha kelganlari: jadval birinchi ko'rilgan vaqtidan hisoblanadi.
+        x.ahead(-seconds)
+        x.run_due()?
+        return b.run_due()
+    })
+}
+
+// Ish paytida yuborilgan so'rovlarni `calls` ga yig'adi.
+fn Chat[S]._watch(inout self, run: fn(bot.Bot[S]) -> Result[void]) -> Result[void] {
     let sent: Channel[Call] = channel(10000)
     let ids: Channel[int] = channel(1)
     ids.send(self._message)
@@ -100,7 +118,7 @@ fn Chat[S].update(inout self, kind: str, body: Map[str, json.Json]) -> Result[vo
         let m: json.Json = {"message_id": if edit { j.get("message_id").as_int().or_else(id) } else { id }, "date": 1767225600, "chat": where, "text": j.get("text").as_str().or_else("")}
         return ok(json.encode(if method == "sendMediaGroup" { [m] } else { m }))
     })
-    let r = b.handle(json.encode(u))
+    let r = run(b)
     self.calls = []
     var id = self._message
     while some(c) = sent.try_recv() {

@@ -1,0 +1,40 @@
+ru: `only` tarjimasi yo'q
+ru: `extra` uz tilida yo'q
+en: `hi` da {name} bo'lishi kerak, {nmae} yozilgan
+[uz] uz
+[RU] ru
+[en-US] en
+[en_GB] en
+[de] uz
+[] uz
+0 нет яблок 0 apples 0 ta olma
+1 1 яблоко 1 apple 1 ta olma
+2 2 яблока 2 apples 2 ta olma
+5 5 яблок 5 apples 5 ta olma
+11 11 яблок 11 apples 11 ta olma
+12 12 яблок 12 apples 12 ta olma
+21 21 яблоко 21 apples 21 ta olma
+22 22 яблока 22 apples 22 ta olma
+25 25 яблок 25 apples 25 ta olma
+101 101 яблоко 101 apples 101 ta olma
+111 111 яблок 111 apples 111 ta olma
+-1 -1 яблоко -1 apple -1 ta olma
+faqat o'zbekcha yoq Salom, {name}! Salom, {name}!
+tarjima uz: `` matn bo'lishi kerak
+tarjima uz: JSON 1:2: qo'shtirnoqli kalit kutilgan
+tarjima uz: `a` matn bo'lishi kerak
+tarjima uz: `a.b` son shakli emas
+true
+["ru", "uz"] Привет true
+Salom, &lt;Ali&gt;! ["Savat"]
+Привет, &lt;Ali&gt;! ["Корзина"]
+Hello, {nmae}! ["Cart"]
+Salom, &lt;Ali&gt;! ["Savat"]
+savat: uz
+savat: uz
+ru 3 яблока
+Привет, &lt;Ali&gt;!
+Hello, {nmae}!
+order: message 11: `xx` tarjimasi yo'q
+`xx` tarjimasi yo'q
+kod 0

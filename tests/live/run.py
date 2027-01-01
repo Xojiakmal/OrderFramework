@@ -205,6 +205,100 @@ def test_steps(d):
             assert t.texts(c) == ["Ism?", "Yosh?", f"Ism{c} {c}", "tamom"], t.texts(c)
 
 
+def test_jobs(d):
+    """Kechiktirilgan ish `kill -9` dan keyin ham bajariladi, chala qolgani yana boshlanadi, tugagani takrorlanmaydi."""
+    with Live(d, DB=f"sqlite:{d}/jobs.db") as t:
+        t.say(1, "/keyin 0 tez")
+        until(lambda: "eslatma tez" in t.texts(1))
+        t.say(2, "/keyin 2 kech")
+        t.say(3, "/keyin 0 sekin")
+        until(lambda: len(t.texts()) == 4)
+        time.sleep(0.8)
+        t.bot.kill()
+        t.bot.wait()
+        assert "eslatma sekin" not in t.texts(3)
+        time.sleep(1.5)
+        t.start()
+        until(lambda: len(t.texts()) == 6)
+        time.sleep(1)
+        assert t.texts(1) == ["yozildi", "eslatma tez"] and t.texts(2) == ["yozildi", "eslatma kech"] and t.texts(3) == ["yozildi", "eslatma sekin"], t.texts()
+        # Ish ustida to'xtatilsa, tugatiladi.
+        t.say(4, "/keyin 0 sekin")
+        until(lambda: len(t.texts()) == 7)
+        time.sleep(0.8)
+        assert t.stop() == 0
+        assert t.texts(4) == ["yozildi", "eslatma sekin"], t.texts(4)
+
+
+def test_timer(d):
+    """Jadval o'z vaqtida yuradi va ikki marta ishlamaydi."""
+    with Live(d, TICK="1") as t:
+        until(lambda: len(t.texts(9)) == 4)
+        at = [c["at"] for c in t.log()]
+        assert all(0.4 < b - a < 2.1 for a, b in zip(at, at[1:])) and at[3] - at[0] > 2, at
+
+
+def test_cast(d):
+    """Ommaviy xabar `kill -9` dan keyin davom etadi, hech kimga ikki marta bormaydi, bloklaganlar va uzilganlar ajratiladi."""
+    n = 400
+    with Live(d, DB=f"sqlite:{d}/cast.db", RATE="200") as t:
+        t.say(1, f"/hammaga {n}")
+        until(lambda: len(t.texts(1)) == 1)
+        cast = t.texts(1)[0].split()[1]
+        until(lambda: t.texts().count("yangilik") > 50)
+        t.fail("sendMessage", 403, "Forbidden: bot was blocked by the user", times=3)
+        t.fail("sendMessage", 400, "Bad Request: chat not found", times=2)
+        t.fail("sendMessage", 429, "Too Many Requests: retry after 1", times=1, retry_after=1)
+        until(lambda: t.texts().count("yangilik") > 120)
+        t.bot.kill()
+        t.bot.wait()
+        t.start()
+        until(lambda: t.texts().count("yangilik") > 200)
+        t.fail("sendMessage", cut=True)
+        last = [-1, 0]
+
+        def quiet():
+            k = len(t.texts())
+            if k != last[0]:
+                last[:] = [k, time.time()]
+            return time.time() - last[1] > 2.5
+        until(quiet, 30)
+        t.say(1, f"/holat {cast}")
+        until(lambda: len(t.texts(1)) == 2)
+        got = t.texts(1)[1]
+        import re
+        v = {k: int(x) for k, x in re.findall(r"(\w+): (\d+)", got)}
+        assert v["total"] == n and v["waiting"] == 0 and v["blocked"] == 3 and v["failed"] == 2 and "finished: true" in got, got
+        assert v["sent"] + v["unknown"] == n - 5 and 1 <= v["unknown"] <= 33, got
+        each = {}
+        for c in t.log():
+            if c["body"]["text"] == "yangilik":
+                each[c["body"]["chat_id"]] = each.get(c["body"]["chat_id"], 0) + 1
+        # Faqat 429 olgani qayta so'raladi. O'lim paytida belgilangani yuborilmay qolishi mumkin: u "noma'lum" hisobida.
+        assert sum(x - 1 for x in each.values()) == 1, each
+        assert n - len(each) <= v["unknown"], (n - len(each), got)
+
+
+def test_offline(d):
+    """Tarmoq yo'q paytda ommaviy xabar yo'qolmaydi: aloqa tiklangach davom etadi."""
+    with Live(d, DB=f"sqlite:{d}/off.db", RATE="50") as t:
+        t.say(1, "/hammaga 100")
+        until(lambda: t.texts().count("yangilik") > 20)
+        t.mock.kill()
+        t.mock.wait()
+        time.sleep(1.5)
+        t.mock = subprocess.Popen([f"{d}/mock", "-addr", f"127.0.0.1:{t.port}"])
+        until(lambda: socket.socket().connect_ex(("127.0.0.1", t.port)) == 0)
+
+        def state():
+            t.say(1, "/holat 1")
+            time.sleep(0.5)
+            return any("finished: true" in x for x in t.texts(1))
+        until(state, 30)
+        got = [x for x in t.texts(1) if "finished: true" in x][0]
+        assert "failed: 0" in got and "waiting: 0" in got, got
+
+
 def test_file(d):
     with Live(d) as t:
         t.say(5, "fayl")

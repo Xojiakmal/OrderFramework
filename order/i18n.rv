@@ -1,0 +1,206 @@
+// Tarjimalar: har til alohida JSON faylda, `lang/uz.json`, `lang/ru.json`.
+//
+//     {"hello": "Salom, {name}!", "menu": {"cart": "Savat"}, "apples": {"one": "{n} яблоко", "few": "{n} яблока", "many": "{n} яблок", "other": "{n} яблока"}}
+//
+// Ichma-ich kalit nuqta bilan olinadi: "menu.cart". `other` bor obyekt son shakllari bo'ladi.
+import fs
+import json
+
+struct Words {
+    // Foydalanuvchi tili yo'q bo'lsa, shu til olinadi.
+    main: str
+    _langs: Map[str, Map[str, json.Json]] = {}
+}
+
+fn load(dir: str, main: str) -> Result[Words] {
+    var texts: Map[str, str] = {}
+    for f in fs.list(dir)? {
+        match f.strip_suffix(".json") {
+            some(lang) => { texts[lang] = fs.read("{dir}/{f}")? }
+            none => {}
+        }
+    }
+    return parse(texts, main)
+}
+
+// Fayl o'rniga tayyor matnlardan: til kodi va JSON.
+fn parse(texts: Map[str, str], main: str) -> Result[Words] {
+    var w = Words(main: main)
+    for lang, text in texts {
+        var all: Map[str, json.Json] = {}
+        match json.parse(text) {
+            ok(j) => { _flat(lang, "", j, &all)? }
+            err(e) => { return err("tarjima {lang}: {e.message}") }
+        }
+        w._langs[lang.lower()] = all
+    }
+    if not w._langs.has(main) { return err("tarjima: `{main}` tili yo'q, borlari: {w._langs.keys().join(", ")}") }
+    return ok(w)
+}
+
+fn _flat(lang: str, key: str, j: json.Json, inout out: Map[str, json.Json]) -> Result[void] {
+    match j {
+        str(_) => { out[key] = j }
+        map(m) => {
+            if m.has("other") {
+                for form, text in m {
+                    if text.as_str().is_none() or not ["zero", "one", "two", "few", "many", "other"].contains(form) { return err("tarjima {lang}: `{key}.{form}` son shakli emas") }
+                }
+                out[key] = j
+                return ok()
+            }
+            for k, x in m { _flat(lang, if key == "" { k } else { "{key}.{k}" }, x, &out)? }
+        }
+        _ => { return err("tarjima {lang}: `{key}` matn bo'lishi kerak") }
+    }
+    return ok()
+}
+
+// Bor tillar.
+fn Words.langs(self) -> List[str] { return self._langs.keys() }
+
+// "en-US" uchun "en", tarjimasi yo'q til uchun asosiysi.
+fn Words.pick(self, lang: str) -> str {
+    let l = lang.lower().replace("_", "-")
+    if self._langs.has(l) { return l }
+    let short = l.split("-")[0]
+    return if self._langs.has(short) { short } else { self.main }
+}
+
+fn _forms(j: json.Json) -> List[str] {
+    match j {
+        map(m) => { return m.values().map(fn(x) => x.as_str().or_else("")) }
+        _ => { return [j.as_str().or_else("")] }
+    }
+}
+
+// Matndagi `{nom}` lar.
+fn _holes(j: json.Json) -> List[str] {
+    var out: List[str] = []
+    for text in _forms(j) {
+        for p in text.split("\{").slice(1, text.split("\{").len) {
+            let name = p.split("\}")[0]
+            if p.contains("\}") and not out.contains(name) { out.push(name) }
+        }
+    }
+    return out.sorted()
+}
+
+fn _names(j: json.Json) -> str {
+    let all = _holes(j)
+    return if all.len == 0 { "`\{nom\}` siz" } else { all.map(fn(x) => "\{" + x + "\}").join(", ") }
+}
+
+// Kamchiliklar: yetishmagan va ortiqcha kalitlar, mos kelmagan `{nom}` lar. Bo'sh ro'yxat: hammasi joyida.
+fn Words.problems(self) -> List[str] {
+    var out: List[str] = []
+    let base = self._langs[self.main]
+    for lang, all in self._langs {
+        if lang == self.main { continue }
+        for key, x in base {
+            match all.get(key) {
+                some(y) => {
+                    if _holes(x) != _holes(y) { out.push("{lang}: `{key}` da {_names(x)} bo'lishi kerak, {_names(y)} yozilgan") }
+                }
+                none => { out.push("{lang}: `{key}` tarjimasi yo'q") }
+            }
+        }
+        for key in all.keys() {
+            if not base.has(key) { out.push("{lang}: `{key}` {self.main} tilida yo'q") }
+        }
+    }
+    return out
+}
+
+fn Words._find(self, lang: str, key: str) -> Option[json.Json] {
+    match self._langs[self.pick(lang)].get(key) {
+        some(x) => { return some(x) }
+        none => { return self._langs[self.main].get(key) }
+    }
+}
+
+// Tarjimasi yo'q kalitning o'zi qaytadi.
+fn Words.text(self, lang: str, key: str, vars: Map[str, str]) -> str {
+    match self._find(lang, key) {
+        some(x) => { return _fill(_forms(x)[0], vars) }
+        none => { return key }
+    }
+}
+
+// Songa mos shakl, `{n}` o'rniga son qo'yiladi.
+fn Words.count(self, lang: str, key: str, n: int, vars: Map[str, str]) -> str {
+    match self._find(lang, key) {
+        some(x) => {
+            var v = vars
+            v["n"] = str(n)
+            let own = if self._langs[self.pick(lang)].has(key) { self.pick(lang) } else { self.main }
+            let text = match x {
+                map(m) => if n == 0 and m.has("zero") { m["zero"] } else { m.get(_form(own, n)).or_else(m["other"]) }
+                _ => x
+            }
+            return _fill(text.as_str().or_else(key), v)
+        }
+        none => { return key }
+    }
+}
+
+// Shu kalitning hamma tillardagi matnlari: klaviatura tugmasini tanish uchun.
+fn Words.all(self, key: str) -> List[str] {
+    var out: List[str] = []
+    for lang in self.langs() {
+        let t = self.text(lang, key, {})
+        if not out.contains(t) { out.push(t) }
+    }
+    return out
+}
+
+fn Words.has(self, key: str) -> bool { return self._langs[self.main].has(key) }
+
+fn _fill(text: str, vars: Map[str, str]) -> str {
+    let parts = text.split("\{")
+    var out = parts[0]
+    for p in parts.slice(1, parts.len) {
+        match p.split_once("\}") {
+            some(x) => {
+                match vars.get(x[0]) {
+                    some(v) => { out += v + x[1] }
+                    none => { out += "\{" + p }
+                }
+            }
+            none => { out += "\{" + p }
+        }
+    }
+    return out
+}
+
+// CLDR son shakllari: https://cldr.unicode.org/index/cldr-spec/plural-rules
+fn _form(lang: str, count: int) -> str {
+    let n = if count < 0 { -count } else { count }
+    let l = lang.split("-")[0]
+    let d = n % 10
+    let h = n % 100
+    if ["ru", "uk", "be"].contains(l) {
+        if d == 1 and h != 11 { return "one" }
+        return if d >= 2 and d <= 4 and (h < 12 or h > 14) { "few" } else { "many" }
+    }
+    if ["sr", "hr", "bs"].contains(l) {
+        if d == 1 and h != 11 { return "one" }
+        return if d >= 2 and d <= 4 and (h < 12 or h > 14) { "few" } else { "other" }
+    }
+    if l == "pl" {
+        if n == 1 { return "one" }
+        return if d >= 2 and d <= 4 and (h < 12 or h > 14) { "few" } else { "many" }
+    }
+    if l == "cs" or l == "sk" {
+        if n == 1 { return "one" }
+        return if n >= 2 and n <= 4 { "few" } else { "other" }
+    }
+    if l == "ar" {
+        if n == 0 { return "zero" }
+        if n == 1 { return "one" }
+        if n == 2 { return "two" }
+        return if h >= 3 and h <= 10 { "few" } else if h >= 11 { "many" } else { "other" }
+    }
+    if l == "fr" or l == "pt" or l == "hi" or l == "fa" { return if n <= 1 { "one" } else { "other" } }
+    return if n == 1 { "one" } else { "other" }
+}

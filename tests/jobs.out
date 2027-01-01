@@ -1,0 +1,61 @@
+-- kechiktirish
+yozildi: []
+erta: []
+vaqtida: ["choy 0 (job, 7, 7, Ali)"]
+yana emas: []
+zanjir: []
++10: ["zanjir 2 (job, 7, 7, Ali)"]
++10: ["zanjir 1 (job, 7, 7, Ali)"]
++10: ["zanjir 0 (job, 7, 7, Ali)"]
++10: []
+bekor: ["true false"]
+jim: []
+order: message 5: `yoq` ishi yo'q: `b.job("yoq", ...)` bilan qo'shing
+nomsiz: xato `yoq` ishi yo'q: `b.job("yoq", ...)` bilan qo'shing
+xato: []
+order: job 6: ish xatosi
+xato ish: xato ish xatosi
+xato qaytmaydi: []
+guruh: []
+guruh: ["guruh 0 (job, -100500, 7, Ali)"]
+-- o'lib qolgan ish
+1 0 1
+0
+-- jadval
+kuniga 1 soatlik true
+uch kunlik tanaffus 2
+1782878400 1782964800
+82800
+9 30
+true
+true
+true
+true
+-- ommaviy xabar
+order: message 8: sendMessage: Forbidden: bot was blocked by the user
+boshlash: xato sendMessage: Forbidden: bot was blocked by the user
+boshlash: ["Progress(total: 3, waiting: 3, sent: 0, blocked: 0, failed: 0, unknown: 0, finished: false)"]
+yuborish: ["Salom '\"\\ 😀", "Salom '\"\\ 😀", "Salom '\"\\ 😀", "Salom '\"\\ 😀", "Salom '\"\\ 😀", "Salom '\"\\ 😀"]
+sendMessage {"chat_id":1,"text":"Salom '\"\\ 😀"}
+sendMessage {"chat_id":2,"text":"Salom '\"\\ 😀"}
+sendMessage {"chat_id":3,"text":"Salom '\"\\ 😀"}
+sendMessage {"chat_id":1,"text":"Salom '\"\\ 😀"}
+sendMessage {"chat_id":2,"text":"Salom '\"\\ 😀"}
+sendMessage {"chat_id":3,"text":"Salom '\"\\ 😀"}
+rasm: []
+rasm: ["tugmali"]
+sendMessage {"chat_id":4,"text":"tugmali","reply_markup":{"inline_keyboard":[[{"text":"Ko'rish","callback_data":"see"}]]}}
+sendPhoto {"chat_id":5,"photo":"f"}
+true Progress(total: 3, waiting: 0, sent: 3, blocked: 0, failed: 0, unknown: 0, finished: true)
+true
+Progress(total: 5, waiting: 0, sent: 2, blocked: 1, failed: 1, unknown: 1, finished: true) [2]
+true Progress(total: 2, waiting: 2, sent: 0, blocked: 0, failed: 0, unknown: 0, finished: false)
+Progress(total: 2, waiting: 2, sent: 0, blocked: 0, failed: 0, unknown: 0, finished: true)
+Progress(total: 1203, waiting: 0, sent: 1203, blocked: 0, failed: 0, unknown: 0, finished: true)
+true
+-- bazasiz
+order: message 2: ommaviy xabar uchun `b.database(sql.open(...)?)?` kerak
+cast: xato ommaviy xabar uchun `b.database(sql.open(...)?)?` kerak
+ish: []
+ish: ["xotira 0 (job, 7, 7, Ali)"]
+kod 0

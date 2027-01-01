@@ -1,0 +1,76 @@
+// Tarjimalar va foydalanuvchi tili.
+import order/bot
+import order/client
+import order/i18n
+import order/menu
+import order/test
+
+fn words() -> Result[i18n.Words] {
+    return i18n.parse({
+        "uz": "\{\"hi\": \"Salom, \{name\}!\", \"menu\": \{\"cart\": \"Savat\"\}, \"apples\": \{\"other\": \"\{n\} ta olma\"\}, \"only\": \"faqat o'zbekcha\"\}",
+        "ru": "\{\"hi\": \"Привет, \{name\}!\", \"menu\": \{\"cart\": \"Корзина\"\}, \"apples\": \{\"zero\": \"нет яблок\", \"one\": \"\{n\} яблоко\", \"few\": \"\{n\} яблока\", \"many\": \"\{n\} яблок\", \"other\": \"\{n\} яблока\"\}, \"extra\": \"x\"\}",
+        "en": "\{\"hi\": \"Hello, \{nmae\}!\", \"menu\": \{\"cart\": \"Cart\"\}, \"apples\": \{\"one\": \"\{n\} apple\", \"other\": \"\{n\} apples\"\}, \"only\": \"only\"\}"
+    }, "uz")
+}
+
+fn run() -> Result[void] {
+    let w = words()?
+    for p in w.problems() { print(p) }
+    for l in ["uz", "RU", "en-US", "en_GB", "de", ""] { print("[{l}] {w.pick(l)}") }
+    for n in [0, 1, 2, 5, 11, 12, 21, 22, 25, 101, 111, -1] { print(n, w.count("ru", "apples", n, {}), w.count("en", "apples", n, {}), w.count("uz", "apples", n, {})) }
+    print(w.text("ru", "only", {}), w.text("ru", "yoq", {}), w.text("uz", "hi", {}), w.text("uz", "hi", {"name": "\{name\}"}))
+    for bad in ["[1]", "\{", "\{\"a\": 1\}", "\{\"a\": \{\"other\": \"x\", \"b\": \"y\"\}\}"] {
+        match i18n.parse({"uz": bad}, "uz") {
+            ok(x) => { print("xato kutilgan edi {x.main}") }
+            err(e) => { print(e.message) }
+        }
+    }
+    print(i18n.parse({}, "uz").is_err())
+    let files = i18n.load("tests/lang", "uz")?
+    print(files.langs().sorted(), files.text("ru", "hi", {}), i18n.load("tests/yoq", "uz").is_err())
+
+    var b = bot.with(client.Client(token: "T"), 0)
+    b.parse_mode = "HTML"
+    b.languages(w)
+    b.command("start", fn(c: bot.Ctx[int]) -> Result[void] {
+        var m = menu.keys()
+        m.text(c.t("menu.cart"))
+        return c.reply_with(c.t_with("hi", {"name": c.name}), m)
+    })
+    b.command("lang", fn(c0: bot.Ctx[int]) -> Result[void] {
+        let c = c0.set_lang(c0.args)?
+        return c.reply("{c.lang} {c.count("apples", 3)}")
+    })
+    b.word("menu.cart", fn(c: bot.Ctx[int]) -> Result[void] { return c.reply("savat: {c.lang}") })
+    var t = test.chat(b)
+    t.name = "<Ali>"
+    for l in ["uz", "ru", "en-US", "fr"] {
+        t.lang = l
+        t.send("/start")?
+        print(t.text(), t.buttons())
+    }
+    t.press("Savat")?
+    print(t.text())
+    t.send("Корзина")?
+    print(t.text())
+    t.send("/lang ru")?
+    print(t.text())
+    t.lang = "en"
+    t.send("/start")?
+    print(t.text())
+    t.user = 8
+    t.send("/start")?
+    print(t.text())
+    match t.send("/lang xx") {
+        ok() => { print("xato kutilgan edi") }
+        err(e) => { print(e.message) }
+    }
+    return ok()
+}
+
+fn main() {
+    match run() {
+        ok() => {}
+        err(e) => { print("xato: {e.message}") }
+    }
+}

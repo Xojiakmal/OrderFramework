@@ -1,0 +1,182 @@
+// Kechiktirilgan ishlar, jadval va ommaviy xabar. SQL_URL: boshqa baza (`tests/sql.sh`).
+import order/api
+import order/bot
+import order/client
+import order/jobs
+import order/menu
+import order/test
+import os
+import sql
+import time
+
+struct Remind { text: str, n: int = 0 }
+
+fn make(db: Option[sql.Db]) -> Result[bot.Bot[int]] {
+    var b = bot.with(client.Client(token: "T"), 0)
+    b.zone = "Asia/Tashkent"
+    match db {
+        some(d) => { b.database(d)? }
+        none => {}
+    }
+    b.job("remind", fn(c: bot.Ctx[int], r: Remind) -> Result[void] {
+        if r.text == "xato" { return err("ish xatosi") }
+        if r.n > 0 { let _ = c.later(10, "remind", Remind(text: r.text, n: r.n - 1))? }
+        return c.reply("{r.text} {r.n} ({c.kind}, {c.chat}, {c.user}, {c.name})")
+    })
+    b.command("in", fn(c: bot.Ctx[int]) -> Result[void] {
+        let p = c.args.split(" ")
+        let _ = c.later(p[0].to_int().or_else(0), "remind", Remind(text: p[1], n: p[2].to_int().or_else(0)))?
+        return ok()
+    })
+    b.command("undo", fn(c: bot.Ctx[int]) -> Result[void] {
+        let id = c.later(5, "remind", Remind(text: "bekor"))?
+        return c.reply("{c.cancel(id)?} {c.cancel(id)?}")
+    })
+    b.command("bad", fn(c: bot.Ctx[int]) -> Result[void] {
+        let _ = c.later(5, "yoq", 1)?
+        return ok()
+    })
+    b.every("tick", 3600, fn(c: bot.Ctx[int]) -> Result[void] { return c.api.client.run("sendMessage", "\{\"chat_id\":1,\"text\":\"tick\"\}") })
+    b.daily("report", "09:00", fn(c: bot.Ctx[int]) -> Result[void] { return c.api.client.run("sendMessage", "\{\"chat_id\":1,\"text\":\"report\"\}") })
+    b.command("photo", fn(c: bot.Ctx[int]) -> Result[void] {
+        var m = menu.inline()
+        m.press("Ko'rish", "see")
+        let _ = c.broadcast_with([4], "tugmali", m)?
+        let _ = c.broadcast_call([5], "sendPhoto", api.SendPhoto(chat_id: 0, photo: "f"))?
+        return ok()
+    })
+    b.command("cast", fn(c: bot.Ctx[int]) -> Result[void] {
+        let id = c.broadcast([3, 1, 2, 3, 1], "Salom '\"\\ 😀")?
+        return c.reply("{c.progress(id)?}")
+    })
+    return ok(b)
+}
+
+fn say(what: str, inout t: test.Chat[int], text: str) {
+    let r = t.send(text)
+    show(what, t, r)
+}
+
+fn skip(what: str, inout t: test.Chat[int], seconds: int) {
+    let r = t.skip(seconds)
+    show(what, t, r)
+}
+
+fn show(what: str, t: test.Chat[int], r: Result[void]) {
+    match r {
+        ok() => { print("{what}: {t.texts()}") }
+        err(e) => { print("{what}: xato {e.message}") }
+    }
+}
+
+fn run() -> Result[void] {
+    let db = sql.open(os.env("SQL_URL").or_else("sqlite::memory:"))?
+    for table in ["order_jobs", "order_times", "order_casts", "order_sends"] { db.exec("drop table if exists {table}", [])? }
+    var t = test.chat(make(some(db))?)
+
+    print("-- kechiktirish")
+    say("yozildi", &t, "/in 60 choy 0")
+    skip("erta", &t, 59)
+    skip("vaqtida", &t, 1)
+    skip("yana emas", &t, 100)
+    say("zanjir", &t, "/in 10 zanjir 2")
+    for _ in 0..4 { skip("+10", &t, 10) }
+    say("bekor", &t, "/undo")
+    skip("jim", &t, 10)
+    say("nomsiz", &t, "/bad")
+    say("xato", &t, "/in 1 xato 0")
+    skip("xato ish", &t, 1)
+    skip("xato qaytmaydi", &t, 1)
+    t.chat = -100500
+    t.type = "supergroup"
+    say("guruh", &t, "/in 5 guruh 0")
+    skip("guruh", &t, 5)
+
+    print("-- o'lib qolgan ish")
+    var j = jobs.Jobs(names: ["a"])
+    j.use_db(db)?
+    let id = j.add("a", "1", "\{\}", 0)?
+    print(j.take(1, 10)?.len, j.take(1, 10)?.len, j.take(2, 10)?.len)
+    j.finish(id)?
+    print(j.take(3, 10)?.len)
+
+    print("-- jadval")
+    var day = 0
+    var ticks = 0
+    for _ in 0..48 {
+        t.skip(1800)?
+        for x in t.texts() { if x == "tick" { ticks += 1 } else { day += 1 } }
+    }
+    print("kuniga", day, "soatlik", ticks >= 23 and ticks <= 24)
+    t.skip(86400 * 3)?
+    print("uch kunlik tanaffus", t.texts().len)
+    // 2026-07-01 03:59:59 UTC: Toshkentda 08:59:59.
+    let clock = jobs.Timer(name: "x", clock: "09:00", zone: "Asia/Tashkent")
+    print(clock.next(1782878399)?, clock.next(1782878400)?)
+    // Nyu-Yorkda 2026-03-08 kuni soat bir soat oldinga suriladi.
+    let ny = jobs.Timer(name: "x", clock: "09:00", zone: "America/New_York")
+    print(ny.next(1772895600)? - ny.next(1772805600)?)
+    let now = int(os.time())
+    let local = time.local(jobs.Timer(name: "x", clock: "09:30").next(now)?)
+    print(local.hour, local.minute)
+    for bad in [jobs.Timer(name: "x"), jobs.Timer(name: "x", clock: "9:00"), jobs.Timer(name: "x", clock: "24:00"), jobs.Timer(name: "x", clock: "09:00", zone: "Yoq/Joy")] { print(bad.check().is_err()) }
+
+    print("-- ommaviy xabar")
+    t.fail("sendMessage", 403, "Forbidden: bot was blocked by the user")
+    say("boshlash", &t, "/cast")
+    t = test.chat(make(some(db))?)
+    say("boshlash", &t, "/cast")
+    skip("yuborish", &t, 0)
+    for c in t.calls { print(c.method, c.body) }
+    say("rasm", &t, "/photo")
+    skip("rasm", &t, 0)
+    for c in t.calls { print(c.method, c.body) }
+    var bots = jobs.Jobs(given: true)
+    bots.use_db(db)?
+    print(bots.progress(1)?.finished, bots.progress(2)?)
+    print(bots.progress(99).is_err())
+
+    // Har xil javoblar.
+    let fake = client.Client(token: "T").with_fake(fn(_: str, body: str) -> Result[str] {
+        let n = body.split("chat_id\":")[1].split("\}")[0].split(",")[0].to_int().or_else(0)
+        if n == 2 { return err(Error(message: "Forbidden: user is deactivated", code: 403)) }
+        if n == 3 { return err(Error(message: "Bad Request: chat not found", code: 400)) }
+        if n == 4 { return err(Error(message: "uzildi", code: 0)) }
+        return ok("true")
+    })
+    let mixed = bots.broadcast("sendPhoto", "\{\"photo\":\"f\"\}", [1, 2, 3, 4, 5])?
+    bots.drain(fake)?
+    print(bots.progress(mixed)?, bots.blocked(mixed)?)
+
+    // Aloqa yo'q: navbatda qoladi.
+    let down = client.Client(token: "T").with_fake(fn(_: str, _: str) -> Result[str] { return err(Error(message: "http: Failed to connect to api.telegram.org", code: 0)) })
+    let wait = bots.broadcast("sendMessage", "\{\"text\":\"a\"\}", [1, 2])?
+    print(bots.deliver(down, jobs.Cast(id: wait, method: "sendMessage", body: "\{\"text\":\"a\"\}"), 1)?, bots.progress(wait)?)
+    bots.stop(wait)?
+    bots.drain(fake)?
+    print(bots.progress(wait)?)
+
+    var many: List[int] = []
+    for i in 0..1203 { many.push(i * 7 + 5000000000) }
+    let big = bots.broadcast("sendMessage", "\{\"text\":\"a\"\}", many)?
+    bots.drain(fake)?
+    print(bots.progress(big)?)
+    print(bots.broadcast("sendMessage", "[1]", [1]).is_err())
+
+    print("-- bazasiz")
+    t = test.chat(make(none)?)
+    say("cast", &t, "/cast")
+    say("ish", &t, "/in 5 xotira 0")
+    skip("ish", &t, 5)
+    return ok()
+}
+
+fn main() {
+    match run() {
+        ok() => {}
+        err(e) => {
+            print("xato: {e.message}")
+            os.exit(1)
+        }
+    }
+}

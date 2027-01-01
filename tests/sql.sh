@@ -1,12 +1,14 @@
 #!/bin/sh
-# Suhbat holatini PostgreSQL, MySQL va MariaDB'da sinaydi: natija SQLite'dagi bilan bir xil bo'lishi kerak.
+# Suhbat holati, kechiktirilgan ishlar va ommaviy xabarni PostgreSQL, MySQL va MariaDB'da sinaydi: natija SQLite'dagi bilan bir xil bo'lishi kerak.
 # Docker va libpq kerak, libmariadb tizimda bo'lmasa obrazdan olinadi. Serverlar vaqtinchalik, oxirida o'chiriladi.
 cd "$(dirname "$0")/.." || exit 1
 T=$(mktemp -d)
 id=$$
 trap 'docker rm -f order-pg-$id order-my-$id order-maria-$id >/dev/null 2>&1; rm -rf "$T"' EXIT
 trap 'exit 1' INT TERM
-"${RAVEN:-raven}" build tests/state.rv -o "$T/state" || exit 1
+"${RAVEN:-raven}" build tests/state.rv -o "$T/state" & a=$!
+"${RAVEN:-raven}" build tests/jobs.rv -o "$T/jobs" || exit 1
+wait $a || exit 1
 
 if ! ldconfig -p | grep -q libmariadb.so.3; then
     docker run --rm --entrypoint sh mariadb:lts -c 'cd /usr/lib/*/libmariadb3/plugin && tar -ch -C ../.. libmariadb.so.3 -C "$PWD" caching_sha2_password.so' | tar -x -C "$T"
@@ -32,7 +34,9 @@ one() {
         echo "kod $code" >> "$T/$name"
         grep -q "topilmadi, uni tizimga" "$T/$name" && break
     done
-    if diff tests/state.out "$T/$name" > "$T/$name.diff"; then echo "+ $name"; else
+    SQL_URL=$url timeout 60 "$T/jobs" > "$T/$name.jobs" 2>&1
+    echo "kod $?" >> "$T/$name.jobs"
+    if diff tests/state.out "$T/$name" > "$T/$name.diff" && diff tests/jobs.out "$T/$name.jobs" > "$T/$name.diff"; then echo "+ $name"; else
         echo "- $name"; head -20 "$T/$name.diff"; return 1
     fi
 }

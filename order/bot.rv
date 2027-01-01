@@ -4,9 +4,12 @@
 import json
 import order/api
 import order/client
+import order/i18n
+import order/jobs
 import order/menu
 import order/state
 import os
+import random
 import sql
 
 extern "C" "./pages.h" {
@@ -44,7 +47,10 @@ struct Part {
 }
 
 // Bitta yangilanish: turi, tanasi va butun matni.
-struct Job { id: int, kind: str, body: str, text: str, part: Part, key: int }
+struct Job { id: int, kind: str, body: str, text: str, part: Part, key: int, due: Option[Due] = none }
+
+// Kechiktirilgan ish yoki jadval. `id` 0: jadval. Tugagach `back` ga yoziladi.
+struct Due { id: int, name: str, data: str, back: Channel[bool] }
 
 // Bot haqida.
 struct Me { id: int = 0, first_name: str = "", username: str = "" }
@@ -81,6 +87,8 @@ struct Ctx[S] {
     _inline: Option[str]
     _answered: Option[Channel[bool]]
     _store: state.Store
+    _jobs: jobs.Jobs
+    _words: Option[i18n.Words]
 }
 
 struct Next[S] {
@@ -120,6 +128,10 @@ struct Bot[S] {
     updates: List[str] = []
     // Ma'lumoti eski bo'lgan tugma bosilganda.
     old_button: str = "Bu tugma eskirgan"
+    // `daily` vaqti qaysi zonada: "Asia/Tashkent". Bo'sh bo'lsa, kompyuterniki.
+    zone: str = ""
+    // Ommaviy xabar soniyasiga nechtadan ketadi. Telegram'ning bepul chegarasi 30 atrofida.
+    rate: int = 25
     me: Me
     _commands: Map[str, fn(Ctx[S]) -> Result[void]] = {}
     _texts: Map[str, fn(Ctx[S]) -> Result[void]] = {}
@@ -133,6 +145,10 @@ struct Bot[S] {
     _infos: List[Info] = []
     _steps: Map[str, fn(Ctx[S], str) -> Result[void]] = {}
     _store: state.Store
+    _tasks: Map[str, fn(Ctx[S], str) -> Result[void]] = {}
+    _timers: List[jobs.Timer] = []
+    _jobs: jobs.Jobs
+    _words: Option[i18n.Words] = none
     // Ro'yxatdan o'tkazishdagi birinchi xato: `run` qaytaradi.
     _wrong: str = ""
 }
@@ -149,7 +165,7 @@ fn new[S](state: S) -> Result[Bot[S]] {
     return ok(with(c, state))
 }
 
-fn with[S](c: client.Client, state: S) -> Bot[S] { return Bot(api: api.Api(client: c), state: state, me: Me(), _store: _memory()) }
+fn with[S](c: client.Client, state: S) -> Bot[S] { return Bot(api: api.Api(client: c), state: state, me: Me(), _store: _memory(), _jobs: jobs.Jobs()) }
 
 // `with` ichida `state` parametri modul nomini yopadi.
 fn _memory() -> state.Store { return state.memory() }
@@ -220,8 +236,64 @@ fn Bot[S].step[T: Json](inout self, name: str, f: fn(Ctx[S], T) -> Result[void])
     }
 }
 
-// Suhbat holati shu bazada saqlanadi va bot qayta yonganda davom etadi. Berilmasa, xotirada turadi.
-fn Bot[S].database(inout self, db: sql.Db) -> Result[void] { return self._store.use_db(db) }
+// Suhbatlar, kechiktirilgan ishlar va ommaviy xabarlar shu bazada saqlanadi va bot qayta yonganda davom etadi.
+// Berilmasa, xotirada turadi. Jadvallar `order_` bilan boshlanadi va o'zi ochiladi.
+fn Bot[S].database(inout self, db: sql.Db) -> Result[void] {
+    self._store.use_db(db)?
+    self._jobs.use_db(db)?
+    self._jobs.given = true
+    return ok()
+}
+
+// `c.later(soniya, nom, data)` bilan kechiktirilgan ish. Handler'dagi `c.reply` o'sha chatga yozadi.
+// Ish ustida dastur o'lib qolsa, keyingi safar yana bajariladi.
+fn Bot[S].job[T: Json](inout self, name: str, f: fn(Ctx[S], T) -> Result[void]) {
+    self._task(name, fn(c: Ctx[S], data: str) -> Result[void] {
+        let x: T = json.decode(data)?
+        return f(c, x)
+    })
+    self._jobs.names.push(name)
+}
+
+fn Bot[S]._task(inout self, name: str, f: fn(Ctx[S], str) -> Result[void]) {
+    if name == "" or name.len > 100 { self._fail("ish nomi 1 dan 100 baytgacha bo'ladi: `{name}`") }
+    if self._tasks.has(name) { self._fail("`{name}` ishi ikki marta berilgan") }
+    match self._jobs.ready() {
+        ok() => {}
+        err(e) => { self._fail(e.message) }
+    }
+    self._tasks[name] = f
+}
+
+// Har `seconds` soniyada. Oldingisi tugamagan bo'lsa, yangisi boshlanmaydi.
+fn Bot[S].every(inout self, name: str, seconds: int, f: fn(Ctx[S]) -> Result[void]) { self._timer(jobs.Timer(name: name, every: seconds), f) }
+
+// Har kuni shu vaqtda: `b.daily("hisobot", "09:00", f)`. Zona `b.zone` da, undan oldin beriladi.
+// Bot o'chiq paytda o'tib ketgani yonganda bir marta bajariladi.
+fn Bot[S].daily(inout self, name: str, clock: str, f: fn(Ctx[S]) -> Result[void]) { self._timer(jobs.Timer(name: name, clock: clock, zone: self.zone), f) }
+
+fn Bot[S]._timer(inout self, t: jobs.Timer, f: fn(Ctx[S]) -> Result[void]) {
+    match t.check() {
+        ok() => {}
+        err(e) => { self._fail(e.message) }
+    }
+    self._task(t.name, fn(c: Ctx[S], _: str) -> Result[void] { return f(c) })
+    self._timers.push(t)
+}
+
+// Tarjimalar: `b.languages(i18n.load("lang", "uz")?)`. Shundan keyin `c.lang` bor tillardan biri bo'ladi.
+fn Bot[S].languages(inout self, w: i18n.Words) { self._words = some(w) }
+
+// Klaviatura tugmasi istalgan tilda bosilganda. `languages` dan keyin chaqiriladi.
+fn Bot[S].word(inout self, key: str, f: fn(Ctx[S]) -> Result[void]) {
+    match self._words {
+        some(w) => {
+            if not w.has(key) { self._fail("`{key}` tarjimasi yo'q") }
+            for t in w.all(key) { self.text(t, f) }
+        }
+        none => { self._fail("`word` dan oldin `languages` chaqiriladi") }
+    }
+}
 
 // Xabar ichidagi narsa ("photo", "contact", "location"...) yoki yangilanish turi ("inline_query", "my_chat_member"...).
 fn Bot[S].on(inout self, what: str, f: fn(Ctx[S]) -> Result[void]) {
@@ -360,6 +432,19 @@ fn Bot[S]._ctx(self, j: Job) -> Ctx[S] {
     let user = if p.from.is_some() { p.from.unwrap() } else { p.user.or_else(From(id: 0)) }
     let text = if p.text.is_some() { p.text.unwrap() } else if p.caption.is_some() { p.caption.unwrap() } else { p.query.or_else("") }
     let press: Option[Channel[bool]] = if j.kind == "callback_query" { some(channel(1)) } else { none }
+    var lang = user.language_code.or_else("")
+    match self._words {
+        some(w) => {
+            if user.id != 0 {
+                match self._store.lang(user.id) {
+                    ok(x) => { lang = x.or_else(lang) }
+                    err(e) => { _log("til: {e.message}") }
+                }
+            }
+            lang = w.pick(lang)
+        }
+        none => {}
+    }
     return Ctx(
         api: self.api,
         state: self.state,
@@ -370,7 +455,7 @@ fn Bot[S]._ctx(self, j: Job) -> Ctx[S] {
         user: user.id,
         name: user.first_name,
         username: user.username.or_else(""),
-        lang: user.language_code.or_else(""),
+        lang: lang,
         text: text,
         args: "",
         data: p.data.or_else(""),
@@ -382,7 +467,9 @@ fn Bot[S]._ctx(self, j: Job) -> Ctx[S] {
         _business: seen.business_connection_id,
         _inline: p.inline_message_id,
         _answered: press,
-        _store: self._store
+        _store: self._store,
+        _jobs: self._jobs,
+        _words: self._words
     )
 }
 
@@ -404,6 +491,15 @@ fn _command(text: str, me: str) -> Option[List[str]] {
 // Yangilanishga mos handler'ni topib bajaradi.
 fn Bot[S]._route(self, c0: Ctx[S]) -> Result[void] {
     var c = c0
+    match c._job.due {
+        some(d) => {
+            match self._tasks.get(d.name) {
+                some(f) => { return f(c, d.data) }
+                none => { return err("`{d.name}` ishi endi yo'q") }
+            }
+        }
+        none => {}
+    }
     if c.kind == "message" {
         if c.text.starts_with("/") {
             match _command(c.text, self.me.username) {
@@ -485,6 +581,18 @@ fn Bot[S]._work(self, j: Job) -> Result[void] {
             ok() => {}
             err(e) => { _log(e.message) }
         }
+    }
+    match j.due {
+        some(d) => {
+            if d.id != 0 {
+                match self._jobs.finish(d.id) {
+                    ok() => {}
+                    err(e) => { _log("{d.name}: {e.message}") }
+                }
+            }
+            d.back.send(true)
+        }
+        none => {}
     }
     match r {
         ok() => { return ok() }
@@ -636,6 +744,78 @@ fn Ctx[S].form[T: Json](self) -> Result[Option[T]] {
     }
 }
 
+// Ishni `seconds` soniyadan keyin bajaradi, raqamini qaytaradi: `c.later(3600, "remind", Remind(...))?`.
+fn Ctx[S].later[T: Json](self, seconds: int, name: str, data: T) -> Result[int] {
+    var p = self._job.part
+    // Faqat chat va odam kerak.
+    p.id = none
+    p.text = none
+    p.caption = none
+    p.data = none
+    p.query = none
+    return self._jobs.add(name, json.encode(data), json.compact(p), seconds)
+}
+
+// Kechiktirilgan ishni bekor qiladi. Bajarilib bo'lgan bo'lsa, `false`.
+fn Ctx[S].cancel(self, id: int) -> Result[bool] { return self._jobs.cancel(id) }
+
+// Matnni hamma `chats` ga yuborishni boshlaydi va darhol qaytadi. Raqami bilan `c.progress` holatini aytadi.
+fn Ctx[S].broadcast(self, chats: List[int], text: str) -> Result[int] { return self._cast(chats, text, none) }
+
+// Tugmalar bilan.
+fn Ctx[S].broadcast_with(self, chats: List[int], text: str, m: menu.Menu) -> Result[int] { return self._cast(chats, text, some(m.json()?)) }
+
+fn Ctx[S]._cast(self, chats: List[int], text: str, markup: Option[json.Json]) -> Result[int] {
+    return self._jobs.broadcast("sendMessage", json.compact(Say(business_connection_id: none, chat_id: 0, message_thread_id: none, text: text, parse_mode: _some(self._mode), reply_markup: markup)), chats)
+}
+
+// Boshqa metod bilan: `c.broadcast_call(chats, "sendPhoto", api.SendPhoto(chat_id: 0, photo: file_id))`.
+fn Ctx[S].broadcast_call[T: Json](self, chats: List[int], method: str, data: T) -> Result[int] { return self._jobs.broadcast(method, json.compact(data), chats) }
+
+// Ommaviy xabar holati: jami, kutayotgan, yetgan, bloklagan.
+fn Ctx[S].progress(self, id: int) -> Result[jobs.Progress] { return self._jobs.progress(id) }
+
+// Botni bloklaganlar: ularni o'z ro'yxatingizdan chiqaring.
+fn Ctx[S].blocked(self, id: int) -> Result[List[int]] { return self._jobs.blocked(id) }
+
+fn Ctx[S].stop_broadcast(self, id: int) -> Result[void] { return self._jobs.stop(id) }
+
+// Foydalanuvchi tilidagi matn.
+fn Ctx[S].t(self, key: str) -> str { return self.t_with(key, {}) }
+
+// `{nom}` lar o'rniga qiymat qo'yiladi. `parse_mode` "HTML" bo'lsa, qiymatlar `escape` qilinadi.
+fn Ctx[S].t_with(self, key: str, vars: Map[str, str]) -> str {
+    return match self._words {
+        some(w) => w.text(self.lang, key, self._safe(vars))
+        none => key
+    }
+}
+
+// Songa mos shakl: `c.count("apples", 5)`.
+fn Ctx[S].count(self, key: str, n: int) -> str {
+    return match self._words {
+        some(w) => w.count(self.lang, key, n, {})
+        none => key
+    }
+}
+
+fn Ctx[S]._safe(self, vars: Map[str, str]) -> Map[str, str] {
+    if self._mode != "HTML" { return vars }
+    var out: Map[str, str] = {}
+    for k, v in vars { out[k] = escape(v) }
+    return out
+}
+
+// Foydalanuvchi tilini eslab qoladi. Shu handler ichida `c.lang` eskisicha qoladi, kerak bo'lsa `c` ni almashtiring: `c = c.set_lang("ru")?`.
+fn Ctx[S].set_lang(self, lang: str) -> Result[Ctx[S]] {
+    let w = self._words.or_err("`set_lang` uchun `b.languages` kerak")?
+    if not w.langs().contains(lang) { return err("`{lang}` tarjimasi yo'q") }
+    self._store.set_lang(self.user, lang)?
+    var c = self
+    c.lang = lang
+    return ok(c)
+}
+
 // Shu xabarni o'chiradi.
 fn Ctx[S].delete(self) -> Result[void] { return self.api.client.run("deleteMessage", json.encode({"chat_id": self.chat, "message_id": self.message_id})) }
 
@@ -659,7 +839,7 @@ fn escape(text: str) -> str { return text.replace("&", "&amp;").replace("<", "&l
 
 // ---- Polling ----
 
-enum Event { jobs(List[Job]), done(int), stop, fatal(str) }
+enum Event { jobs(List[Job]), due(Job), done(int), stop, fatal(str) }
 
 struct Poll { offset: int, limit: int, timeout: int, allowed_updates: List[str] }
 
@@ -701,6 +881,12 @@ fn Bot[S]._prepare(inout self) -> Result[void] {
             return err(e)
         }
     }
+    match self._words {
+        some(w) => {
+            for p in w.problems() { _log("tarjima {p}") }
+        }
+        none => {}
+    }
     if self._infos.len > 0 { self.api.client.run("setMyCommands", json.encode({"commands": self._infos}))? }
     return ok()
 }
@@ -710,12 +896,16 @@ fn Bot[S]._get_me(self) -> Result[Me] { return self.api.client.call("getMe", "\{
 fn Bot[S]._loop(self) -> Result[void] {
     let most = max(1, self.workers)
     let cap = max(100, self.queue)
-    // Kutayotgan ishlar `cap + 100` dan oshmaydi, shuning uchun `jobs.send` hech qachon to'xtamaydi.
-    let jobs: Channel[Job] = channel(cap + 100)
+    // Kutayotgan ishlar bundan oshmaydi, shuning uchun `work.send` hech qachon to'xtamaydi.
+    let work: Channel[Job] = channel(cap + 100 + DUE + self._timers.len)
     let events: Channel[Event] = channel(most + 4)
     let more: Channel[bool] = channel(1)
     spawn _poller(self.api.client, self.poll, self._allowed(), events, more)
     spawn _watch(events)
+    if self._tasks.len > 0 { spawn _clock(self._jobs, self._timers, events) }
+    let closed: Channel[bool] = channel(1)
+    let casts = self._jobs.given
+    if casts { spawn jobs.run_casts(self._jobs, self.api.client, self.rate, closed) }
 
     // Band chatlar va ularning navbatda turgan xabarlari.
     var busy: Map[int, List[Job]] = {}
@@ -742,16 +932,30 @@ fn Bot[S]._loop(self) -> Result[void] {
                     running += 1
                     if running > opened and opened < most {
                         opened += 1
-                        spawn _worker(self, jobs, events)
+                        spawn _worker(self, work, events)
                     }
-                    jobs.send(j)
+                    work.send(j)
                 }
                 hungry = true
+            }
+            due(j) => {
+                // To'xtashda bazada qoladi va keyingi safar bajariladi.
+                if stopping { continue }
+                pending += 1
+                if busy.has(j.key) { busy[j.key].push(j) } else {
+                    busy[j.key] = []
+                    running += 1
+                    if running > opened and opened < most {
+                        opened += 1
+                        spawn _worker(self, work, events)
+                    }
+                    work.send(j)
+                }
             }
             done(key) => {
                 pending -= 1
                 if busy[key].len > 0 {
-                    jobs.send(busy[key].remove(0))
+                    work.send(busy[key].remove(0))
                 } else {
                     busy.remove(key)
                     running -= 1
@@ -768,8 +972,9 @@ fn Bot[S]._loop(self) -> Result[void] {
             more.send(true)
         }
     }
-    jobs.close()
+    work.close()
     if fatal != "" { return err(fatal) }
+    if casts { let _ = closed.recv() }
     // Ishlangan xabarlar tasdiqlanadi, aks holda keyingi safar yana keladi.
     if offset > 0 {
         let _ = self.api.client.poll("getUpdates", json.encode({"offset": offset, "limit": 1, "timeout": 0}), 5.0)
@@ -784,6 +989,77 @@ fn _worker[S](b: Bot[S], jobs: Channel[Job], events: Channel[Event]) {
         let _ = b._work(j)
         events.send(Event.done(key))
     }
+}
+
+// Bir vaqtda bajarilayotgan kechiktirilgan ishlar chegarasi.
+let DUE = 100
+
+// Kechiktirilgan ishning `Job` i: o'sha chatdagi xabarlar bilan bitta navbatda turadi.
+fn _due(r: jobs.Row, back: Channel[bool]) -> Job {
+    let read: Result[Part] = json.decode(r.place)
+    let p = read.or_else(Part())
+    return Job(id: r.id, kind: "job", body: "\{\}", text: "\{\}", part: p, key: _key(p, -r.id), due: some(Due(id: r.id, name: r.name, data: r.data, back: back)))
+}
+
+// `key`: jadval ishlari hech bir chatga tegishli emas.
+fn _tick(name: str, i: int, back: Channel[bool]) -> Job { return Job(id: 0, kind: "timer", body: "\{\}", text: "\{\}", part: Part(), key: -4000000000000000000 - i, due: some(Due(id: 0, name: name, data: "", back: back))) }
+
+fn _clock(j: jobs.Jobs, timers: List[jobs.Timer], events: Channel[Event]) {
+    let boot = random.range(1, 9000000000000000)
+    let room: Channel[bool] = channel(DUE)
+    for _ in 0..DUE { room.send(true) }
+    var idle: List[Channel[bool]] = []
+    for _ in timers {
+        let c: Channel[bool] = channel(1)
+        c.send(true)
+        idle.push(c)
+    }
+    while not os.stopping() {
+        for i in 0..timers.len {
+            if idle[i].try_recv().is_none() { continue }
+            match j.ring(timers[i]) {
+                ok(now) => { if now { events.send(Event.due(_tick(timers[i].name, i, idle[i]))) } else { idle[i].send(true) } }
+                err(e) => {
+                    _log("{timers[i].name}: {e.message}")
+                    idle[i].send(true)
+                }
+            }
+        }
+        var free = 0
+        while free < DUE and room.try_recv().is_some() { free += 1 }
+        if free > 0 {
+            match j.take(boot, free) {
+                ok(rows) => {
+                    for r in rows { events.send(Event.due(_due(r, room))) }
+                    free -= rows.len
+                }
+                err(e) => { _log("kechiktirilgan ishlar: {e.message}") }
+            }
+        }
+        for _ in 0..free { room.send(true) }
+        client.pause(if free == 0 { 0.05 } else { 0.5 })
+    }
+}
+
+// Testda vaqtni oldinga suradi.
+fn Bot[S].ahead(inout self, seconds: int) { self._jobs.ahead += seconds }
+
+// Vaqti kelgan hamma ishni shu oqimda bajaradi: testlar uchun (`test.Chat.skip`).
+fn Bot[S].run_due(self) -> Result[void] {
+    if self._wrong != "" { return err(self._wrong) }
+    if self._tasks.len == 0 { return self._jobs.drain(self.api.client) }
+    let back: Channel[bool] = channel(DUE)
+    for i in 0..self._timers.len {
+        if self._jobs.ring(self._timers[i])? {
+            self._work(_tick(self._timers[i].name, i, back))?
+            let _ = back.recv()
+        }
+    }
+    for r in self._jobs.take(random.range(1, 9000000000000000), DUE)? {
+        self._work(_due(r, back))?
+        let _ = back.recv()
+    }
+    return self._jobs.drain(self.api.client)
 }
 
 fn _watch(events: Channel[Event]) {
