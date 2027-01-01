@@ -1,0 +1,62 @@
+xotira
+  salom: ["alik"]
+  /start: ["Ismingiz?"]
+  salom: ["Shahar?"]
+  Toshkent: ["Tugmani bosing"]
+  /cancel: ["Bekor: [city] -> []"]
+  salom: ["alik"]
+order: message 8: `yoq` qadami yo'q: `b.step("yoq", ...)` bilan qo'shing
+  /bad: xato `yoq` qadami yo'q: `b.step("yoq", ...)` bilan qo'shing
+  /old: []
+order: message 10: `name` qadamining saqlangan ma'lumoti eskirgan: obyekt kutilgan, bu yerda satr
+  x: xato `name` qadamining saqlangan ma'lumoti eskirgan: obyekt kutilgan, bu yerda satr
+  x: ["boshqa: x"]
+  rasm: ["Matn yozing"]
+  tahrir qadamga bormaydi: ["boshqa: tahrir"]
+  tugma: ["Vali, Toshkent [\"a'\\\"\\\\? 😀\"]"]
+  tugma yana: ["Suhbat tugagan"]
+  1 start: ["Ismingiz?"]
+  9007199254740991 start: ["Ismingiz?"]
+  1: ["Shahar?"]
+  katta raqam: ["Bekor: [name] -> []"]
+  1: ["Bekor: [city] -> []"]
+baza
+  salom: ["alik"]
+  /start: ["Ismingiz?"]
+  salom: ["Shahar?"]
+  Toshkent: ["Tugmani bosing"]
+  /cancel: ["Bekor: [city] -> []"]
+  salom: ["alik"]
+order: message 8: `yoq` qadami yo'q: `b.step("yoq", ...)` bilan qo'shing
+  /bad: xato `yoq` qadami yo'q: `b.step("yoq", ...)` bilan qo'shing
+  /old: []
+order: message 10: `name` qadamining saqlangan ma'lumoti eskirgan: obyekt kutilgan, bu yerda satr
+  x: xato `name` qadamining saqlangan ma'lumoti eskirgan: obyekt kutilgan, bu yerda satr
+  x: ["boshqa: x"]
+  rasm: ["Matn yozing"]
+  tahrir qadamga bormaydi: ["boshqa: tahrir"]
+  tugma: ["Vali, Toshkent [\"a'\\\"\\\\? 😀\"]"]
+  tugma yana: ["Suhbat tugagan"]
+  1 start: ["Ismingiz?"]
+  9007199254740991 start: ["Ismingiz?"]
+  1: ["Shahar?"]
+  katta raqam: ["Bekor: [name] -> []"]
+  1: ["Bekor: [city] -> []"]
+qayta yonish
+  davom: ["Vali, Buxoro [\"a'\\\"\\\\? 😀\"]"]
+eskirish
+  bir hafta keyin: ["boshqa: kech"]
+  qoldi 0
+ro'yxatdan o'tkazish
+ikki marta: `name` qadami ikki marta berilgan
+nomsiz: qadam nomi 1 dan 100 baytgacha bo'ladi: ``
+parallel
+  true
+  true
+  true
+  true
+  true
+  true
+  true
+  true
+kod 0

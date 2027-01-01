@@ -1,0 +1,36 @@
+// O'lchov boti: `main echo`, `main route` yoki `main fsm`.
+import order/bot
+
+struct Form { name: str = "" }
+
+fn start(c: bot.Ctx[int]) -> Result[void] {
+    c.go("name", Form())?
+    return c.reply("Ismingiz? {c.args}")
+}
+
+fn name(c: bot.Ctx[int], _: Form) -> Result[void] {
+    let p = c.text.split(" ")
+    c.go("age", Form(name: p[0]))?
+    return c.reply("Yoshingiz? {p[1]}")
+}
+
+fn age(c: bot.Ctx[int], f: Form) -> Result[void] {
+    let p = c.text.split(" ")
+    c.done()?
+    return c.reply("{f.name}, {p[0]} yosh {p[1]}")
+}
+
+fn main() -> Result[void] {
+    var b = bot.new(0)?
+    let load = args().get(0).or_else("echo")
+    if load == "echo" {
+        b.otherwise(fn(c: bot.Ctx[int]) -> Result[void] { return c.reply(c.text) })
+    } else if load == "fsm" {
+        b.command("start", start)
+        b.step("name", name)
+        b.step("age", age)
+    } else {
+        for i in 0..100 { b.command("buyruq{i}", fn(c: bot.Ctx[int]) -> Result[void] { return c.reply("javob{i} {c.args}") }) }
+    }
+    return b.run()
+}

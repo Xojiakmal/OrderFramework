@@ -1,0 +1,168 @@
+// Suhbat qadamlari: xotirada va bazada bir xil ishlaydi. SQL_URL: boshqa baza (`tests/sql.sh`).
+import order/bot
+import order/client
+import order/menu
+import order/test
+import os
+import sql
+
+struct Form { name: str = "", tags: List[str] = [] }
+struct Pick { city: str }
+
+fn start(c: bot.Ctx[int]) -> Result[void] {
+    c.go("name", Form())?
+    return c.reply("Ismingiz?")
+}
+
+fn name(c: bot.Ctx[int], f: Form) -> Result[void] {
+    if c.text == "" { return c.reply("Matn yozing") }
+    var x = f
+    x.name = c.text
+    x.tags.push("a'\"\\? 😀")
+    c.go("city", x)?
+    var m = menu.inline()
+    m.button("Toshkent", "city", Pick(city: "Toshkent"))
+    return c.reply_with("Shahar?", m)
+}
+
+fn city(c: bot.Ctx[int], _: Form) -> Result[void] { return c.reply("Tugmani bosing") }
+
+fn picked(c: bot.Ctx[int], p: Pick) -> Result[void] {
+    let form: Option[Form] = c.form()?
+    match form {
+        some(f) => {
+            c.done()?
+            return c.edit("{f.name}, {p.city} {f.tags}")
+        }
+        none => { return c.alert("Suhbat tugagan") }
+    }
+}
+
+fn make() -> bot.Bot[int] {
+    var b = bot.with(client.Client(token: "T"), 0)
+    b.command("start", start)
+    b.command("cancel", fn(c: bot.Ctx[int]) -> Result[void] {
+        let at = c.step()?
+        c.done()?
+        return c.reply("Bekor: [{at}] -> [{c.step()?}]")
+    })
+    b.command("bad", fn(c: bot.Ctx[int]) -> Result[void] { return c.go("yoq", 0) })
+    b.command("old", fn(c: bot.Ctx[int]) -> Result[void] { return c.go("name", "boshqa tur") })
+    b.step("name", name)
+    b.step("city", city)
+    b.button("city", picked)
+    b.text("salom", fn(c: bot.Ctx[int]) -> Result[void] { return c.reply("alik") })
+    b.otherwise(fn(c: bot.Ctx[int]) -> Result[void] { return c.reply("boshqa: {c.text}") })
+    return b
+}
+
+fn show(what: str, t: test.Chat[int], r: Result[void]) {
+    match r {
+        ok() => print("  {what}: {t.texts()}")
+        err(e) => print("  {what}: xato {e.message}")
+    }
+}
+
+fn talk(b: bot.Bot[int]) -> Result[void] {
+    var t = test.chat(b)
+    for text in ["salom", "/start", "salom", "Toshkent", "/cancel", "salom", "/bad", "/old", "x", "x"] {
+        let r = t.send(text)
+        show(text, t, r)
+    }
+    t.send("/start")?
+    var r = t.send_with({"photo": []})
+    show("rasm", t, r)
+    r = t.update("edited_message", {"message_id": 3, "date": 1, "chat": {"id": 7, "type": "private"}, "from": {"id": 7, "is_bot": false, "first_name": "Ali"}, "text": "tahrir"})
+    show("tahrir qadamga bormaydi", t, r)
+    t.send("Vali")?
+    r = t.press("Toshkent")
+    show("tugma", t, r)
+    r = t.press_data("city:\"Toshkent\"")
+    show("tugma yana", t, r)
+
+    // Guruhda har kimning suhbati alohida.
+    t.chat = -100500600700
+    t.type = "supergroup"
+    for user in [1, 9007199254740991] {
+        t.user = user
+        r = t.send("/start")
+        show("{user} start", t, r)
+    }
+    t.user = 1
+    r = t.send("Bir")
+    show("1", t, r)
+    t.user = 9007199254740991
+    r = t.send("/cancel")
+    show("katta raqam", t, r)
+    t.user = 1
+    r = t.send("/cancel")
+    show("1", t, r)
+    return ok()
+}
+
+fn wrong(name: str, b: bot.Bot[int]) {
+    match b.handle("""{"update_id":1}""") {
+        ok() => print("{name}: xato chiqmadi")
+        err(e) => print("{name}: {e.message}")
+    }
+}
+
+fn many(s: bot.Bot[int], i: int, done: Channel[bool]) {
+    for k in 0..300 {
+        var t = test.chat(s)
+        t.user = i * 1000 + k + 1
+        t.chat = t.user
+        let good = t.send("/start").is_ok() and t.send("A{t.user}").is_ok() and t.press_data("city:\"B\"").is_ok()
+        if not good or not t.text().starts_with("A{t.user}, B [") {
+            print(t.texts())
+            done.send(false)
+            return
+        }
+    }
+    done.send(true)
+}
+
+fn main() -> Result[void] {
+    print("xotira")
+    talk(make())?
+    let db = sql.open(os.env("SQL_URL").or_else("sqlite::memory:"))?
+    db.exec("drop table if exists order_steps", [])?
+    print("baza")
+    var b = make()
+    b.database(db)?
+    talk(b)?
+
+    print("qayta yonish")
+    var t = test.chat(b)
+    t.send("/start")?
+    t.send("Vali")?
+    b = make()
+    b.database(db)?
+    t = test.chat(b)
+    var r = t.press_data("city:\"Buxoro\"")
+    show("davom", t, r)
+
+    print("eskirish")
+    t.send("/start")?
+    db.exec("update order_steps set at = at - 604801", [])?
+    r = t.send("kech")
+    show("bir hafta keyin", t, r)
+    b.database(db)?
+    let left: List[Map[str, int]] = db.select("select count(*) as n from order_steps", [])?
+    print("  qoldi {left[0]["n"]}")
+
+    print("ro'yxatdan o'tkazish")
+    b = make()
+    b.step("name", name)
+    wrong("ikki marta", b)
+    b = make()
+    b.step("", name)
+    wrong("nomsiz", b)
+
+    print("parallel")
+    let s = make()
+    let done: Channel[bool] = channel(8)
+    for i in 0..8 { spawn many(s, i, done) }
+    for _ in 0..8 { print("  {done.recv().unwrap()}") }
+    return ok()
+}

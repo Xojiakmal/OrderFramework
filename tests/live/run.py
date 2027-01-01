@@ -32,8 +32,12 @@ class Live:
         for f in fails:
             self.fail(**f)
         self.err = tempfile.TemporaryFile()
-        env = {**os.environ, "BOT_TOKEN": TOKEN, "BOT_SERVER": f"http://127.0.0.1:{self.port}", "ASAN_OPTIONS": "detect_leaks=0", **env}
-        self.bot = subprocess.Popen([f"{d}/bot"], env=env, stderr=self.err)
+        self.cmd = [f"{d}/bot"]
+        self.env = {**os.environ, "BOT_TOKEN": TOKEN, "BOT_SERVER": f"http://127.0.0.1:{self.port}", "ASAN_OPTIONS": "detect_leaks=0", **env}
+        self.start()
+
+    def start(self):
+        self.bot = subprocess.Popen(self.cmd, env=self.env, stderr=self.err)
 
     def http(self, path, body=None):
         data = None if body is None else json.dumps(body).encode()
@@ -181,6 +185,24 @@ def test_token(d):
         t.say(1, "a")
         assert t.bot.wait(5) == 1
         assert "token bekor qilingan" in t.stderr(), t.stderr()
+
+
+def test_steps(d):
+    """Suhbat `kill -9` dan keyin ham to'xtagan joyidan davom etadi."""
+    with Live(d, DB=f"sqlite:{d}/steps.db") as t:
+        for c in range(1, 21):
+            t.say(c, "/reg")
+            t.say(c, f"Ism{c}")
+        until(lambda: len(t.texts()) == 40)
+        t.bot.kill()
+        t.bot.wait()
+        t.start()
+        for c in range(1, 21):
+            t.say(c, str(c))
+            t.say(c, "tamom")
+        until(lambda: len(t.texts()) >= 80)
+        for c in range(1, 21):
+            assert t.texts(c) == ["Ism?", "Yosh?", f"Ism{c} {c}", "tamom"], t.texts(c)
 
 
 def test_file(d):

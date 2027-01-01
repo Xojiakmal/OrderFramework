@@ -1,0 +1,109 @@
+// Suhbat holati: har odam har chatda qaysi qadamda turgani va shu paytgacha yig'ilgan ma'lumot.
+import json
+import os
+import sql
+
+let SHARDS = 32
+
+// `data`: qadam ma'lumoti JSON matnda.
+struct Step { name: str, data: str }
+
+struct Row { step: str, data: str, at: int }
+
+struct Part { rows: Map[str, Row] = {}, clean_at: int = 1000 }
+
+// Bazasiz holat xotirada turadi va dastur to'xtaganda yo'qoladi.
+struct Store {
+    // Shuncha soniya javob bermagan odamning suhbati unutiladi.
+    ttl: int = 604800
+    names: List[str] = []
+    // Har kanalda doim bitta qiymat turadi: uni olgan oqim qaytarmaguncha boshqalar kutadi.
+    _parts: List[Channel[Part]] = []
+    _db: Option[sql.Db] = none
+}
+
+fn memory() -> Store {
+    var s = Store()
+    for _ in 0..SHARDS {
+        let c: Channel[Part] = channel(1)
+        c.send(Part())
+        s._parts.push(c)
+    }
+    return s
+}
+
+// Holat bazada saqlanadi: suhbat dastur qayta yonganda ham davom etadi. Jadval o'zi ochiladi.
+fn Store.use_db(inout self, db: sql.Db) -> Result[void] {
+    db.exec("create table if not exists order_steps (chat bigint not null, usr bigint not null, step varchar(100) not null, data text not null, at bigint not null, primary key (chat, usr))", [])?
+    db.exec("delete from order_steps where at < ?", [int(os.time()) - self.ttl])?
+    self._db = some(db)
+    return ok()
+}
+
+fn Store._part(self, chat: int, user: int) -> Channel[Part] {
+    let n = (chat % SHARDS + user % SHARDS) % SHARDS
+    return self._parts[if n < 0 { n + SHARDS } else { n }]
+}
+
+fn Store.get(self, chat: int, user: int) -> Result[Option[Step]] {
+    let oldest = int(os.time()) - self.ttl
+    match self._db {
+        some(db) => {
+            let rows: List[Row] = db.select("select step, data, at from order_steps where chat = ? and usr = ? and at >= ?", [chat, user, oldest])?
+            match rows.get(0) {
+                some(r) => { return ok(some(Step(name: r.step, data: r.data))) }
+                none => { return ok(none) }
+            }
+        }
+        none => {}
+    }
+    let c = self._part(chat, user)
+    let p = c.recv().unwrap()
+    let row = p.rows.get("{chat}:{user}")
+    c.send(p)
+    match row {
+        some(r) => { return ok(if r.at >= oldest { some(Step(name: r.step, data: r.data)) } else { none }) }
+        none => { return ok(none) }
+    }
+}
+
+fn Store.put(self, chat: int, user: int, step: str, data: str) -> Result[void] {
+    if not self.names.contains(step) { return err("`{step}` qadami yo'q: `b.step(\"{step}\", ...)` bilan qo'shing") }
+    let now = int(os.time())
+    match self._db {
+        some(db) => {
+            let same = if db.kind() == "mysql" { "on duplicate key update step = values(step), data = values(data), at = values(at)" } else { "on conflict (chat, usr) do update set step = excluded.step, data = excluded.data, at = excluded.at" }
+            db.exec("insert into order_steps (chat, usr, step, data, at) values (?, ?, ?, ?, ?) {same}", [chat, user, step, data, now])?
+            return ok()
+        }
+        none => {}
+    }
+    let c = self._part(chat, user)
+    var p = c.recv().unwrap()
+    p.rows["{chat}:{user}"] = Row(step: step, data: data, at: now)
+    // Tashlab ketilgan suhbatlar yig'ilib qolmasin.
+    if p.rows.len >= p.clean_at {
+        var live: Map[str, Row] = {}
+        for k, r in p.rows {
+            if r.at >= now - self.ttl { live[k] = r }
+        }
+        p = Part(rows: live, clean_at: max(1000, live.len * 2))
+    }
+    c.send(p)
+    return ok()
+}
+
+fn Store.remove(self, chat: int, user: int) -> Result[void] {
+    match self._db {
+        some(db) => {
+            db.exec("delete from order_steps where chat = ? and usr = ?", [chat, user])?
+            return ok()
+        }
+        none => {}
+    }
+    let c = self._part(chat, user)
+    var p = c.recv().unwrap()
+    p.rows.remove("{chat}:{user}")
+    c.send(p)
+    return ok()
+}

@@ -5,7 +5,9 @@ import json
 import order/api
 import order/client
 import order/menu
+import order/state
 import os
+import sql
 
 extern "C" "./pages.h" {
     fn order_small_pages()
@@ -78,6 +80,7 @@ struct Ctx[S] {
     _business: Option[str]
     _inline: Option[str]
     _answered: Option[Channel[bool]]
+    _store: state.Store
 }
 
 struct Next[S] {
@@ -128,6 +131,8 @@ struct Bot[S] {
     _uses: List[fn(Ctx[S], Next[S]) -> Result[void]] = []
     _on_error: Option[fn(Ctx[S], Error) -> Result[void]] = none
     _infos: List[Info] = []
+    _steps: Map[str, fn(Ctx[S], str) -> Result[void]] = {}
+    _store: state.Store
     // Ro'yxatdan o'tkazishdagi birinchi xato: `run` qaytaradi.
     _wrong: str = ""
 }
@@ -144,11 +149,14 @@ fn new[S](state: S) -> Result[Bot[S]] {
     return ok(with(c, state))
 }
 
-fn with[S](c: client.Client, state: S) -> Bot[S] { return Bot(api: api.Api(client: c), state: state, me: Me()) }
+fn with[S](c: client.Client, state: S) -> Bot[S] { return Bot(api: api.Api(client: c), state: state, me: Me(), _store: _memory()) }
+
+// `with` ichida `state` parametri modul nomini yopadi.
+fn _memory() -> state.Store { return state.memory() }
 
 // ---- Handler'lar ----
 //
-// Tekshirish tartibi: buyruq yoki tugma, aniq matn, tur (`on`), shart (`when`), `otherwise`.
+// Tekshirish tartibi: buyruq yoki tugma, suhbat qadami, aniq matn, tur (`on`), shart (`when`), `otherwise`.
 
 fn Bot[S]._fail(inout self, why: str) {
     if self._wrong == "" { self._wrong = why }
@@ -192,6 +200,28 @@ fn Bot[S].button[T: Json](inout self, name: str, f: fn(Ctx[S], T) -> Result[void
         }
     })
 }
+
+// Suhbat qadami: odam `c.go(nom, data)` bilan shu qadamga o'tkazilgan bo'lsa, keyingi xabari shu yerga keladi.
+// Buyruq va tugmalar qadamdan oldin tekshiriladi, shuning uchun `/cancel` har doim ishlaydi.
+fn Bot[S].step[T: Json](inout self, name: str, f: fn(Ctx[S], T) -> Result[void]) {
+    if self._steps.has(name) { self._fail("`{name}` qadami ikki marta berilgan") }
+    if name == "" or name.len > 100 { self._fail("qadam nomi 1 dan 100 baytgacha bo'ladi: `{name}`") }
+    self._store.names.push(name)
+    self._steps[name] = fn(c: Ctx[S], data: str) -> Result[void] {
+        let form: Result[T] = json.decode(data)
+        match form {
+            ok(x) => { return f(c, x) }
+            err(e) => {
+                // Dastur yangilanib, struct o'zgargan: suhbat boshidan boshlanadi.
+                c.done()?
+                return err("`{name}` qadamining saqlangan ma'lumoti eskirgan: {e.message}")
+            }
+        }
+    }
+}
+
+// Suhbat holati shu bazada saqlanadi va bot qayta yonganda davom etadi. Berilmasa, xotirada turadi.
+fn Bot[S].database(inout self, db: sql.Db) -> Result[void] { return self._store.use_db(db) }
 
 // Xabar ichidagi narsa ("photo", "contact", "location"...) yoki yangilanish turi ("inline_query", "my_chat_member"...).
 fn Bot[S].on(inout self, what: str, f: fn(Ctx[S]) -> Result[void]) {
@@ -351,7 +381,8 @@ fn Bot[S]._ctx(self, j: Job) -> Ctx[S] {
         _topic: if seen.is_topic_message { seen.message_thread_id } else { none },
         _business: seen.business_connection_id,
         _inline: p.inline_message_id,
-        _answered: press
+        _answered: press,
+        _store: self._store
     )
 }
 
@@ -387,6 +418,18 @@ fn Bot[S]._route(self, c0: Ctx[S]) -> Result[void] {
                 }
                 // Guruhda boshqa botga yozilgan.
                 none => { return ok() }
+            }
+        }
+        if self._steps.len > 0 and c.chat != 0 {
+            match self._store.get(c.chat, c.user)? {
+                some(s) => {
+                    match self._steps.get(s.name) {
+                        some(f) => { return f(c, s.data) }
+                        // Bunday qadam endi yo'q.
+                        none => { c.done()? }
+                    }
+                }
+                none => {}
             }
         }
         match self._texts.get(c.text) {
@@ -565,6 +608,34 @@ fn Ctx[S]._was_answered(self) -> bool {
     }
 }
 
+// Odamni suhbatning `step` qadamiga o'tkazadi, `data` shu qadam handler'iga beriladi.
+fn Ctx[S].go[T: Json](self, step: str, data: T) -> Result[void] {
+    if self.chat == 0 or self.user == 0 { return err("`go`: bu yangilanishda chat yoki foydalanuvchi yo'q") }
+    return self._store.put(self.chat, self.user, step, json.encode(data))
+}
+
+// Suhbatni tugatadi.
+fn Ctx[S].done(self) -> Result[void] { return self._store.remove(self.chat, self.user) }
+
+// Odam turgan qadam, suhbat yo'q bo'lsa "".
+fn Ctx[S].step(self) -> Result[str] {
+    match self._store.get(self.chat, self.user)? {
+        some(s) => { return ok(s.name) }
+        none => { return ok("") }
+    }
+}
+
+// Suhbat ma'lumoti, suhbat yo'q bo'lsa none: buyruq va tugma handler'larida kerak bo'ladi.
+fn Ctx[S].form[T: Json](self) -> Result[Option[T]] {
+    match self._store.get(self.chat, self.user)? {
+        some(s) => {
+            let x: T = json.decode(s.data)?
+            return ok(some(x))
+        }
+        none => { return ok(none) }
+    }
+}
+
 // Shu xabarni o'chiradi.
 fn Ctx[S].delete(self) -> Result[void] { return self.api.client.run("deleteMessage", json.encode({"chat_id": self.chat, "message_id": self.message_id})) }
 
@@ -601,7 +672,7 @@ fn Bot[S]._allowed(self) -> List[str] {
             if not ["chat_member", "message_reaction", "message_reaction_count"].contains(k) { out.push(k) }
         }
     } else {
-        if self._commands.len + self._texts.len + self._contents.len > 0 { out.push("message") }
+        if self._commands.len + self._texts.len + self._contents.len + self._steps.len > 0 { out.push("message") }
         if self._buttons.len > 0 { out.push("callback_query") }
     }
     for k in self._kinds.keys() {

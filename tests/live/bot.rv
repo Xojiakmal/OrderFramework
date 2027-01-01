@@ -4,6 +4,7 @@ import order/api
 import order/bot
 import order/client
 import os
+import sql
 
 fn answer(c: bot.Ctx[int]) -> Result[void] {
     let p = c.text.split(" ")
@@ -16,11 +17,29 @@ fn answer(c: bot.Ctx[int]) -> Result[void] {
     return c.reply(c.text)
 }
 
+struct Form { name: str = "" }
+
 fn main() -> Result[void] {
     var b = bot.new(0)?
     b.workers = os.env("WORKERS").or_else("64").to_int().or_else(64)
     b.queue = os.env("QUEUE").or_else("1000").to_int().or_else(1000)
     b.describe("start", "Boshlash")
+    match os.env("DB") {
+        some(url) => { b.database(sql.open(url)?)? }
+        none => {}
+    }
+    b.command("reg", fn(c: bot.Ctx[int]) -> Result[void] {
+        c.go("name", 0)?
+        return c.reply("Ism?")
+    })
+    b.step("name", fn(c: bot.Ctx[int], _: int) -> Result[void] {
+        c.go("age", Form(name: c.text))?
+        return c.reply("Yosh?")
+    })
+    b.step("age", fn(c: bot.Ctx[int], f: Form) -> Result[void] {
+        c.done()?
+        return c.reply("{f.name} {c.text}")
+    })
     b.otherwise(answer)
     return b.run()
 }
