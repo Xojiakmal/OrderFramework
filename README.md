@@ -1,3 +1,5 @@
+<img src="assets/logo.png" alt="Order logotipi" width="160">
+
 # Order
 
 [Raven](https://github.com/Xojiakmal/RavenLanguage) tili uchun Telegram bot framework. Bot bitta mashina kodidagi faylga yig'iladi.
