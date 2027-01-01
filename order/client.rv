@@ -1,0 +1,178 @@
+// Telegram serveriga so'rov yuborish: xatolar, 429 kutish, fayl yuklash.
+import bytes
+import crypto
+import http
+import json
+import os
+
+let SERVER = "https://api.telegram.org"
+
+// Yuboriladigan fayl.
+struct File {
+    name: str
+    data: bytes.Bytes
+    type: str = "application/octet-stream"
+}
+
+// Diskdagi fayl.
+fn file(path: str) -> Result[File] {
+    let parts = path.split("/")
+    return ok(File(name: parts[parts.len - 1], data: bytes.read(path)?))
+}
+
+// Xotiradagi matndan fayl.
+fn text_file(name: str, text: str) -> File { return File(name: name, data: bytes.from(text), type: "text/plain; charset=utf-8") }
+
+// Testda Telegram o'rnida javob beradigan funksiya: metod va JSON tana beriladi, `result` qiymati qaytadi.
+struct Fake { answer: fn(str, str) -> Result[str] }
+
+struct Client {
+    token: str
+    // O'z Bot API serveringiz bo'lsa, manzili.
+    server: str = "https://api.telegram.org"
+    // Telegram'ning test muhiti.
+    test_server: bool = false
+    timeout: float = 30.0
+    // 429 da eng ko'pi bilan necha marta qayta urinadi va bitta kutish necha soniyagacha bo'lishi mumkin.
+    retries: int = 3
+    max_wait: int = 60
+    _files: Map[str, File] = {}
+    _fake: Option[Fake] = none
+}
+
+// Metodga biriktirilgan fayl `attach://nom` bilan ko'rsatiladi.
+fn Client.attach(self, name: str, f: File) -> Client {
+    var c = self
+    c._files[name] = f
+    return c
+}
+
+fn Client.with_fake(self, f: fn(str, str) -> Result[str]) -> Client {
+    var c = self
+    c._fake = some(Fake(answer: f))
+    return c
+}
+
+struct Answer[T] { result: T }
+
+struct Wait { retry_after: Option[int], migrate_to_chat_id: Option[int] }
+
+struct Bad { error_code: int = 0, description: str = "", parameters: Option[Wait] }
+
+// Metodni chaqiradi, natijasini kerakli tipga o'qiydi. Xatoda `e.code` Telegram kodi: 400, 403, 429...
+fn Client.call[T: Json](self, method: str, body: str) -> Result[T] {
+    match self._fake {
+        some(f) => {
+            let answer = f.answer
+            return json.decode(answer(method, body)?)
+        }
+        none => {}
+    }
+    let a: Answer[T] = json.decode(self._send(method, body, self.timeout)?)?
+    return ok(a.result)
+}
+
+// Natijasi kerak bo'lmagan chaqiruv: javob o'qilmaydi.
+fn Client.run(self, method: str, body: str) -> Result[void] {
+    match self._fake {
+        some(f) => {
+            let answer = f.answer
+            answer(method, body)?
+        }
+        none => { self._send(method, body, self.timeout)? }
+    }
+    return ok()
+}
+
+// Telegram natija o'rniga `true` qaytarishi mumkin bo'lgan metodlar.
+fn Client.maybe[T: Json](self, method: str, body: str) -> Result[Option[T]] {
+    let j: json.Json = self.call(method, body)?
+    if j.as_bool().is_some() { return ok(none) }
+    let v: T = j.to()?
+    return ok(some(v))
+}
+
+// Javobning butun matni. Long polling kutishi uchun `timeout` alohida beriladi.
+fn Client.poll(self, method: str, body: str, timeout: float) -> Result[str] { return self._send(method, body, timeout) }
+
+fn Client._url(self, method: str) -> str {
+    let test = if self.test_server { "/test" } else { "" }
+    return "{self.server}/bot{self.token}{test}/{method}"
+}
+
+fn Client._send(self, method: str, body: str, timeout: float) -> Result[str] {
+    var left = self.retries
+    while true {
+        let r = self._once(method, body, timeout)?
+        if r.status == 200 { return ok(r.body) }
+        let parsed: Result[Bad] = json.decode(r.body)
+        let bad = parsed.or_else(Bad(error_code: r.status, description: "HTTP {r.status}", parameters: none))
+        let wait = match bad.parameters {
+            some(p) => p.retry_after.or_else(0)
+            none => 0
+        }
+        // Faqat 429 qayta yuboriladi: Telegram bunday so'rovni bajarmagan. Uzilgan so'rov esa bajarilgan bo'lishi mumkin.
+        if r.status != 429 or left == 0 or wait > self.max_wait or os.stopping() {
+            return err(Error(message: "{method}: {bad.description}", code: if bad.error_code == 0 { r.status } else { bad.error_code }))
+        }
+        left -= 1
+        pause(float(max(wait, 1)))
+    }
+}
+
+// `os.sleep` kabi, lekin dastur to'xtatilsa darhol uyg'onadi.
+fn pause(seconds: float) {
+    let until = os.clock() + seconds
+    while not os.stopping() {
+        let left = until - os.clock()
+        if left <= 0.0 { return }
+        os.sleep(min(left, 0.2))
+    }
+}
+
+fn Client._once(self, method: str, body: str, timeout: float) -> Result[http.Response] {
+    let r = if self._files.len == 0 { http.request("POST", self._url(method), {"Content-Type": "application/json"}, body, timeout) } else { self._upload(method, body, timeout) }
+    match r {
+        ok(x) => return ok(x)
+        err(e) => return err(Error(message: "{method}: {self.hide(e.message)}", code: e.code))
+    }
+}
+
+// Token xato matniga yoki logga tushmasin.
+fn Client.hide(self, text: str) -> str { return if self.token == "" { text } else { text.replace(self.token, "TOKEN") } }
+
+// Fayl bor so'rov `multipart/form-data` bo'ladi: har parametr alohida qism, satr bo'lmagani JSON.
+fn Client._upload(self, method: str, body: str, timeout: float) -> Result[http.Response] {
+    let edge = "order-{crypto.token()}"
+    var out = bytes.Bytes()
+    for k, v in json.parse(body)?.as_map().or_err("{method}: parametrlar obyekt emas")? {
+        let text = match v {
+            str(s) => s
+            _ => json.encode(v)
+        }
+        out.append(bytes.from("--{edge}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{text}\r\n"))
+    }
+    for k, f in self._files {
+        out.append(bytes.from("--{edge}\r\nContent-Disposition: form-data; name=\"{_quote(k)}\"; filename=\"{_quote(f.name)}\"\r\nContent-Type: {_quote(f.type)}\r\n\r\n"))
+        out.append(f.data)
+        out.append(bytes.from("\r\n"))
+    }
+    out.append(bytes.from("--{edge}--\r\n"))
+    return http.upload("POST", self._url(method), {"Content-Type": "multipart/form-data; boundary={edge}"}, out, max(timeout, 300.0))
+}
+
+fn _quote(s: str) -> str { return s.replace("\"", "%22").replace("\r", "%0D").replace("\n", "%0A") }
+
+// Serverdagi faylni yuklab oladi. `path`: `api.get_file(...)` natijasidagi `file_path`.
+fn Client.download(self, path: str) -> Result[bytes.Bytes] {
+    // O'z serveringiz `--local` rejimida diskdagi to'liq yo'lni beradi.
+    if path.starts_with("/") { return bytes.read(path) }
+    let test = if self.test_server { "/test" } else { "" }
+    match http.request("GET", "{self.server}/file/bot{self.token}{test}/{path}", {}, "", 300.0) {
+        ok(r) => {
+            if r.status != 200 { return err(Error(message: "fayl yuklanmadi: HTTP {r.status}", code: r.status)) }
+            return ok(r.bytes())
+        }
+        err(e) => return err(Error(message: "fayl yuklanmadi: {self.hide(e.message)}", code: e.code))
+    }
+}

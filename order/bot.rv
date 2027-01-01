@@ -1,0 +1,751 @@
+// Bot: yangilanishlarni oladi, kerakli funksiyaga beradi, xatolarni ushlaydi.
+//
+// Bitta chatning xabarlari doim tartib bilan, har xil chatlarniki parallel ishlanadi.
+import json
+import order/api
+import order/client
+import order/menu
+import os
+
+extern "C" "./pages.h" {
+    fn order_small_pages()
+}
+
+struct Chat { id: int, type: str = "", title: Option[str] = none }
+
+struct From {
+    id: int
+    first_name: str = ""
+    last_name: Option[str] = none
+    username: Option[str] = none
+    language_code: Option[str] = none
+}
+
+struct Seen { message_id: int = 0, chat: Option[Chat] = none, message_thread_id: Option[int] = none, is_topic_message: bool = false, business_connection_id: Option[str] = none }
+
+// Hamma turdagi yangilanishlarning umumiy maydonlari: qolgani faqat `c.update()` da o'qiladi.
+struct Part {
+    id: Option[str] = none
+    message_id: int = 0
+    chat: Option[Chat] = none
+    from: Option[From] = none
+    user: Option[From] = none
+    text: Option[str] = none
+    caption: Option[str] = none
+    data: Option[str] = none
+    query: Option[str] = none
+    message: Option[Seen] = none
+    inline_message_id: Option[str] = none
+    message_thread_id: Option[int] = none
+    is_topic_message: bool = false
+    business_connection_id: Option[str] = none
+}
+
+// Bitta yangilanish: turi, tanasi va butun matni.
+struct Job { id: int, kind: str, body: str, text: str, part: Part, key: int }
+
+// Bot haqida.
+struct Me { id: int = 0, first_name: str = "", username: str = "" }
+
+// Handler'ga beriladigan hamma narsa.
+struct Ctx[S] {
+    // Telegram'ning istalgan metodi.
+    api: api.Api
+    // `bot.new(holat)` ga berilgan qiymat.
+    state: S
+    me: Me
+    // Yangilanish turi: "message", "callback_query", "my_chat_member"...
+    kind: str
+    // Chat va foydalanuvchi, yo'q bo'lsa 0.
+    chat: int
+    chat_type: str
+    user: int
+    name: str
+    username: str
+    lang: str
+    // Xabar matni yoki rasm va fayl ostidagi yozuv. Inline so'rovda so'rov matni.
+    text: str
+    // Buyruqdan keyingi matn: `/start 42` da "42".
+    args: str
+    // Bosilgan tugma ma'lumoti.
+    data: str
+    message_id: int
+    // Inline, to'lov va tugma so'rovining raqami.
+    query_id: str
+    _job: Job
+    _mode: str
+    _topic: Option[int]
+    _business: Option[str]
+    _inline: Option[str]
+    _answered: Option[Channel[bool]]
+}
+
+struct Next[S] {
+    _uses: List[fn(Ctx[S], Next[S]) -> Result[void]]
+    _at: int
+    _last: fn(Ctx[S]) -> Result[void]
+}
+
+// Keyingi middleware yoki handler.
+fn Next[S].run(self, c: Ctx[S]) -> Result[void] {
+    match self._uses.get(self._at) {
+        some(f) => { return f(c, Next(_uses: self._uses, _at: self._at + 1, _last: self._last)) }
+        none => {}
+    }
+    let last = self._last
+    return last(c)
+}
+
+struct When[S] { test: fn(Ctx[S]) -> bool, run: fn(Ctx[S]) -> Result[void] }
+
+struct Info { command: str, description: str }
+
+struct Bot[S] {
+    api: api.Api
+    state: S
+    // "HTML" yoki "MarkdownV2": `reply`, `send` va `edit` matni uchun.
+    parse_mode: str = ""
+    // Bir vaqtda ishlaydigan oqimlar. Kerak bo'lganda ochiladi.
+    workers: int = 64
+    // Navbatda turishi mumkin bo'lgan yangilanishlar. To'lsa, Telegram'dan yangisi olinmaydi.
+    queue: int = 1000
+    // Telegram yangi xabar bo'lmasa shuncha soniya javobni ushlab turadi.
+    poll: int = 30
+    // Ishga tushishdan oldin yig'ilib qolgan xabarlar tashlab yuboriladi.
+    skip_old: bool = false
+    // Qo'shimcha yangilanish turlari. Odatda ro'yxat handler'lardan o'zi yig'iladi.
+    updates: List[str] = []
+    // Ma'lumoti eski bo'lgan tugma bosilganda.
+    old_button: str = "Bu tugma eskirgan"
+    me: Me
+    _commands: Map[str, fn(Ctx[S]) -> Result[void]] = {}
+    _texts: Map[str, fn(Ctx[S]) -> Result[void]] = {}
+    _buttons: Map[str, fn(Ctx[S]) -> Result[void]] = {}
+    _kinds: Map[str, fn(Ctx[S]) -> Result[void]] = {}
+    _contents: Map[str, fn(Ctx[S]) -> Result[void]] = {}
+    _whens: List[When[S]] = []
+    _otherwise: Option[fn(Ctx[S]) -> Result[void]] = none
+    _uses: List[fn(Ctx[S], Next[S]) -> Result[void]] = []
+    _on_error: Option[fn(Ctx[S], Error) -> Result[void]] = none
+    _infos: List[Info] = []
+    // Ro'yxatdan o'tkazishdagi birinchi xato: `run` qaytaradi.
+    _wrong: str = ""
+}
+
+// Token `BOT_TOKEN` muhit o'zgaruvchisidan olinadi. `state` hamma handler'ga beriladi: baza, sozlamalar.
+fn new[S](state: S) -> Result[Bot[S]] {
+    let token = os.env("BOT_TOKEN").or_else("").trim()
+    if token == "" { return err("BOT_TOKEN yo'q: tokenni @BotFather beradi") }
+    var c = client.Client(token: token)
+    match os.env("BOT_SERVER") {
+        some(s) => { c.server = s }
+        none => {}
+    }
+    return ok(with(c, state))
+}
+
+fn with[S](c: client.Client, state: S) -> Bot[S] { return Bot(api: api.Api(client: c), state: state, me: Me()) }
+
+// ---- Handler'lar ----
+//
+// Tekshirish tartibi: buyruq yoki tugma, aniq matn, tur (`on`), shart (`when`), `otherwise`.
+
+fn Bot[S]._fail(inout self, why: str) {
+    if self._wrong == "" { self._wrong = why }
+}
+
+// `/nom` buyrug'i. Undan keyingi matn `c.args` da.
+fn Bot[S].command(inout self, name: str, f: fn(Ctx[S]) -> Result[void]) {
+    let n = name.strip_prefix("/").or_else(name).lower()
+    if n == "" or n.contains(" ") { self._fail("buyruq nomi noto'g'ri: `{name}`") }
+    if self._commands.has(n) { self._fail("/{n} ikki marta berilgan") }
+    self._commands[n] = f
+}
+
+// Buyruqning Telegram menyusidagi izohi: bot yonganda yuboriladi.
+fn Bot[S].describe(inout self, name: str, text: str) { self._infos.push(Info(command: name.strip_prefix("/").or_else(name), description: text)) }
+
+// Xabar matni aynan shunday bo'lsa: klaviatura tugmalari uchun.
+fn Bot[S].text(inout self, text: str, f: fn(Ctx[S]) -> Result[void]) {
+    if self._texts.has(text) { self._fail("`{text}` matni ikki marta berilgan") }
+    self._texts[text] = f
+}
+
+// `menu.press(matn, nom)` tugmasi.
+fn Bot[S].press(inout self, name: str, f: fn(Ctx[S]) -> Result[void]) {
+    if self._buttons.has(name) { self._fail("`{name}` tugmasi ikki marta berilgan") }
+    self._buttons[name] = f
+}
+
+// `menu.button(matn, nom, data)` tugmasi: ma'lumoti struct bo'lib keladi.
+fn Bot[S].button[T: Json](inout self, name: str, f: fn(Ctx[S], T) -> Result[void]) {
+    let old = self.old_button
+    self.press(name, fn(c: Ctx[S]) -> Result[void] {
+        let text = match c.data.split_once(":") {
+            some(p) => p[1]
+            none => ""
+        }
+        let data: Result[T] = menu.unpack(text)
+        match data {
+            ok(x) => { return f(c, x) }
+            err(_) => { return c.answer(old) }
+        }
+    })
+}
+
+// Xabar ichidagi narsa ("photo", "contact", "location"...) yoki yangilanish turi ("inline_query", "my_chat_member"...).
+fn Bot[S].on(inout self, what: str, f: fn(Ctx[S]) -> Result[void]) {
+    if self._kinds.has(what) or self._contents.has(what) { self._fail("`{what}` ikki marta berilgan") }
+    if api.updates().contains(what) { self._kinds[what] = f } else if api.contents().contains(what) { self._contents[what] = f } else { self._fail("bunday tur yo'q: `{what}`") }
+}
+
+// Shart to'g'ri bo'lsa. Berilgan tartibda tekshiriladi.
+fn Bot[S].when(inout self, test: fn(Ctx[S]) -> bool, f: fn(Ctx[S]) -> Result[void]) { self._whens.push(When(test: test, run: f)) }
+
+// Boshqa hech biri mos kelmasa.
+fn Bot[S].otherwise(inout self, f: fn(Ctx[S]) -> Result[void]) { self._otherwise = some(f) }
+
+// Har yangilanishdan oldin va keyin ishlaydigan qadam: `next.run(c)` keyingisiga o'tkazadi.
+fn Bot[S].use(inout self, f: fn(Ctx[S], Next[S]) -> Result[void]) { self._uses.push(f) }
+
+// Handler xato qaytarsa yoki panic bo'lsa. Berilmasa, xato stderr'ga yoziladi.
+fn Bot[S].on_error(inout self, f: fn(Ctx[S], Error) -> Result[void]) { self._on_error = some(f) }
+
+// ---- Bitta yangilanish ----
+
+struct Member { key: str, from: int, to: int }
+
+// `text[at]` dagi `{` dan boshlab obyekt a'zolari. Ichki qiymatlar o'qilmaydi, faqat chegarasi topiladi.
+// `at` obyektdan keyingi baytga suriladi, matn buzilgan bo'lsa -1 bo'ladi.
+fn _members(text: str, inout at: int) -> List[Member] {
+    var out: List[Member] = []
+    var i = at + 1
+    var depth = 1
+    var key = ""
+    var from = -1
+    while i < text.len {
+        let b = text.byte(i)
+        if b == 34 {
+            let start = i + 1
+            i += 1
+            while i < text.len and text.byte(i) != 34 { i += if text.byte(i) == 92 { 2 } else { 1 } }
+            if i >= text.len { break }
+            if depth == 1 and from < 0 { key = text.slice(start, i) }
+        } else if b == 123 or b == 91 {
+            depth += 1
+        } else if b == 58 {
+            if depth == 1 { from = i + 1 }
+        } else if b == 44 {
+            if depth == 1 {
+                out.push(Member(key: key, from: from, to: i))
+                from = -1
+            }
+        } else if b == 125 or b == 93 {
+            depth -= 1
+            if depth == 0 {
+                if from >= 0 { out.push(Member(key: key, from: from, to: i)) }
+                at = i + 1
+                return out
+            }
+        }
+        i += 1
+    }
+    at = -1
+    return out
+}
+
+// `text[at]` dan boshlanadigan `Update`.
+fn _job(text: str, inout at: int) -> Option[Job] {
+    let start = at
+    var id = 0
+    var kind = ""
+    var body = ""
+    for m in _members(text, &at) {
+        if m.key == "update_id" {
+            id = text.slice(m.from, m.to).trim().to_int().or_else(0)
+        } else if kind == "" {
+            kind = m.key
+            body = text.slice(m.from, m.to)
+        }
+    }
+    if at < 0 { return none }
+    let read: Result[Part] = json.decode(body)
+    let part = match read {
+        ok(p) => p
+        err(_) => Part()
+    }
+    return some(Job(id: id, kind: kind, body: body, text: text.slice(start, at), part: part, key: _key(part, id)))
+}
+
+// Tartib shu raqam ichida saqlanadi: chat, u yo'q bo'lsa foydalanuvchi.
+fn _key(p: Part, id: int) -> int {
+    match p.chat {
+        some(c) => { return c.id }
+        none => {}
+    }
+    match p.message {
+        some(m) => {
+            match m.chat {
+                some(c) => { return c.id }
+                none => {}
+            }
+        }
+        none => {}
+    }
+    match p.from {
+        some(u) => { return u.id }
+        none => {}
+    }
+    return match p.user {
+        some(u) => u.id
+        none => id
+    }
+}
+
+// `getUpdates` javobidagi hamma yangilanishlar.
+fn _jobs(text: str) -> Result[List[Job]] {
+    var out: List[Job] = []
+    let mark = "\"result\":"
+    var i = text.find(mark).or_err("getUpdates javobi tushunarsiz")? + mark.len
+    while i < text.len {
+        let b = text.byte(i)
+        if b == 123 {
+            match _job(text, &i) {
+                some(j) => { out.push(j) }
+                none => { return err("getUpdates javobi buzilgan") }
+            }
+        } else if b == 93 {
+            return ok(out)
+        } else {
+            i += 1
+        }
+    }
+    return err("getUpdates javobi chala")
+}
+
+fn Bot[S]._ctx(self, j: Job) -> Ctx[S] {
+    let p = j.part
+    let seen = p.message.or_else(Seen(message_id: p.message_id, chat: p.chat, message_thread_id: p.message_thread_id, is_topic_message: p.is_topic_message, business_connection_id: p.business_connection_id))
+    let chat = seen.chat.or_else(Chat(id: 0))
+    let user = if p.from.is_some() { p.from.unwrap() } else { p.user.or_else(From(id: 0)) }
+    let text = if p.text.is_some() { p.text.unwrap() } else if p.caption.is_some() { p.caption.unwrap() } else { p.query.or_else("") }
+    let press: Option[Channel[bool]] = if j.kind == "callback_query" { some(channel(1)) } else { none }
+    return Ctx(
+        api: self.api,
+        state: self.state,
+        me: self.me,
+        kind: j.kind,
+        chat: chat.id,
+        chat_type: chat.type,
+        user: user.id,
+        name: user.first_name,
+        username: user.username.or_else(""),
+        lang: user.language_code.or_else(""),
+        text: text,
+        args: "",
+        data: p.data.or_else(""),
+        message_id: seen.message_id,
+        query_id: p.id.or_else(""),
+        _job: j,
+        _mode: self.parse_mode,
+        _topic: if seen.is_topic_message { seen.message_thread_id } else { none },
+        _business: seen.business_connection_id,
+        _inline: p.inline_message_id,
+        _answered: press
+    )
+}
+
+// `/nom@bot matn` ni ajratadi. Boshqa botga atalgan buyruq bo'lsa none.
+fn _command(text: str, me: str) -> Option[List[str]] {
+    var end = 1
+    while end < text.len and text.byte(end) > 32 { end += 1 }
+    var name = text.slice(1, end)
+    match name.split_once("@") {
+        some(p) => {
+            if p[1].lower() != me.lower() { return none }
+            name = p[0]
+        }
+        none => {}
+    }
+    return some([name.lower(), text.slice(end, text.len).trim()])
+}
+
+// Yangilanishga mos handler'ni topib bajaradi.
+fn Bot[S]._route(self, c0: Ctx[S]) -> Result[void] {
+    var c = c0
+    if c.kind == "message" {
+        if c.text.starts_with("/") {
+            match _command(c.text, self.me.username) {
+                some(p) => {
+                    match self._commands.get(p[0]) {
+                        some(f) => {
+                            c.args = p[1]
+                            return f(c)
+                        }
+                        none => {}
+                    }
+                }
+                // Guruhda boshqa botga yozilgan.
+                none => { return ok() }
+            }
+        }
+        match self._texts.get(c.text) {
+            some(f) => { return f(c) }
+            none => {}
+        }
+        if self._contents.len > 0 {
+            var at = 0
+            for m in _members(c._job.body, &at) {
+                match self._contents.get(m.key) {
+                    some(f) => { return f(c) }
+                    none => {}
+                }
+            }
+        }
+    } else if c.kind == "callback_query" {
+        let name = match c.data.split_once(":") {
+            some(p) => p[0]
+            none => c.data
+        }
+        match self._buttons.get(name) {
+            some(f) => { return f(c) }
+            none => {}
+        }
+    }
+    match self._kinds.get(c.kind) {
+        some(f) => { return f(c) }
+        none => {}
+    }
+    for w in self._whens {
+        let test = w.test
+        if test(c) {
+            let f = w.run
+            return f(c)
+        }
+    }
+    match self._otherwise {
+        some(f) => { return f(c) }
+        none => { return ok() }
+    }
+}
+
+// Bitta yangilanishni oxirigacha ishlaydi. Xato va panic shu yerda qoladi.
+fn Bot[S]._work(self, j: Job) -> Result[void] {
+    let c = self._ctx(j)
+    let r = os.guard(fn() -> Result[void] {
+        if self._uses.len == 0 { return self._route(c) }
+        return Next(_uses: self._uses, _at: 0, _last: fn(x: Ctx[S]) -> Result[void] { return self._route(x) }).run(c)
+    })
+    // Javob berilmagan tugmada Telegram aylanani ko'rsatib turadi.
+    if c.kind == "callback_query" and not c._was_answered() {
+        match c.answer("") {
+            ok() => {}
+            err(e) => { _log(e.message) }
+        }
+    }
+    match r {
+        ok() => { return ok() }
+        err(e) => {
+            match self._on_error {
+                some(f) => {
+                    match os.guard(fn() -> Result[void] { return f(c, e) }) {
+                        ok() => {}
+                        err(bad) => { _log("on_error: {bad.message}") }
+                    }
+                }
+                none => { _log("{c.kind} {j.id}: {e.message}") }
+            }
+            return err(e)
+        }
+    }
+}
+
+fn _log(text: str) { eprint("order: {text}") }
+
+// Tashqaridan kelgan bitta `Update` matnini shu oqimning o'zida ishlaydi.
+fn Bot[S].handle(self, update: str) -> Result[void] {
+    if self._wrong != "" { return err(self._wrong) }
+    var at = update.find("\{").or_err("yangilanish JSON obyekt emas")?
+    let j = _job(update, &at).or_err("yangilanish buzilgan")?
+    return self._work(j)
+}
+
+// ---- Ctx ----
+
+struct Say {
+    business_connection_id: Option[str]
+    chat_id: int
+    message_thread_id: Option[int]
+    text: str
+    parse_mode: Option[str]
+    reply_markup: json.Json
+}
+
+fn Ctx[S]._say(self, text: str, markup: json.Json) -> Result[str] {
+    if self.chat == 0 { return err("`{self.kind}` da chat yo'q, javob yuborib bo'lmaydi") }
+    return ok(json.compact(Say(business_connection_id: self._business, chat_id: self.chat, message_thread_id: self._topic, text: text, parse_mode: _some(self._mode), reply_markup: markup)))
+}
+
+fn _some(s: str) -> Option[str] { return if s == "" { none } else { some(s) } }
+
+// Shu chatga xabar yuboradi.
+fn Ctx[S].reply(self, text: str) -> Result[void] { return self.api.client.run("sendMessage", self._say(text, json.Json.null)?) }
+
+// Tugmalari bilan.
+fn Ctx[S].reply_with(self, text: str, m: menu.Menu) -> Result[void] { return self.api.client.run("sendMessage", self._say(text, m.json()?)?) }
+
+struct Sent { message_id: int }
+
+// `reply_with` kabi, yuborilgan xabar raqamini qaytaradi: keyin o'zgartirish yoki o'chirish uchun.
+fn Ctx[S].send(self, text: str, m: menu.Menu) -> Result[int] {
+    let s: Sent = self.api.client.call("sendMessage", self._say(text, m.json()?)?)?
+    return ok(s.message_id)
+}
+
+struct Edit {
+    business_connection_id: Option[str]
+    chat_id: Option[int]
+    message_id: Option[int]
+    inline_message_id: Option[str]
+    text: str
+    parse_mode: Option[str]
+    reply_markup: json.Json
+}
+
+// Tugmasi bosilgan xabarning matnini almashtiradi, tugmalari olib tashlanadi.
+fn Ctx[S].edit(self, text: str) -> Result[void] { return self._edit(text, json.Json.null) }
+
+fn Ctx[S].edit_with(self, text: str, m: menu.Menu) -> Result[void] { return self._edit(text, m.json()?) }
+
+fn Ctx[S]._edit(self, text: str, markup: json.Json) -> Result[void] {
+    let here = self._inline.is_none()
+    if self.kind != "callback_query" { return err("`edit` faqat tugma bosilganda ishlaydi, boshqa xabar uchun `c.api.edit_message_text`") }
+    let body = Edit(business_connection_id: self._business, chat_id: if here { some(self.chat) } else { none }, message_id: if here { some(self.message_id) } else { none }, inline_message_id: self._inline, text: text, parse_mode: _some(self._mode), reply_markup: markup)
+    match self.api.client.run("editMessageText", json.compact(body)) {
+        ok() => { return ok() }
+        err(e) => {
+            // Matn allaqachon shunday: foydalanuvchi tugmani ikki marta bosgan.
+            if e.message.contains("message is not modified") { return ok() }
+            return err(e)
+        }
+    }
+}
+
+struct Answer { callback_query_id: str, text: Option[str], show_alert: Option[bool] }
+
+// Bosilgan tugmaga ekran tepasida chiqadigan javob. Chaqirilmasa, bo'sh javob o'zi yuboriladi.
+fn Ctx[S].answer(self, text: str) -> Result[void] { return self._answer(text, none) }
+
+// Oynacha bo'lib chiqadigan javob.
+fn Ctx[S].alert(self, text: str) -> Result[void] { return self._answer(text, some(true)) }
+
+fn Ctx[S]._answer(self, text: str, alert: Option[bool]) -> Result[void] {
+    match self._answered {
+        some(was) => {
+            // Ikkinchi javobni Telegram ko'rsatmaydi.
+            if was.try_recv().is_some() {
+                was.send(true)
+                return ok()
+            }
+            was.send(true)
+        }
+        none => { return err("`answer` faqat tugma bosilganda ishlaydi") }
+    }
+    return self.api.client.run("answerCallbackQuery", json.compact(Answer(callback_query_id: self.query_id, text: _some(text), show_alert: alert)))
+}
+
+fn Ctx[S]._was_answered(self) -> bool {
+    match self._answered {
+        some(was) => {
+            if was.try_recv().is_none() { return false }
+            was.send(true)
+            return true
+        }
+        none => { return true }
+    }
+}
+
+// Shu xabarni o'chiradi.
+fn Ctx[S].delete(self) -> Result[void] { return self.api.client.run("deleteMessage", json.encode({"chat_id": self.chat, "message_id": self.message_id})) }
+
+// "yozmoqda..." ko'rsatadi: "typing", "upload_photo", "upload_document"...
+fn Ctx[S].action(self, name: str) -> Result[void] { return self.api.client.run("sendChatAction", json.encode({"chat_id": self.chat, "action": name})) }
+
+// Yangilanishning hamma maydonlari.
+fn Ctx[S].update(self) -> Result[api.Update] { return json.decode(self._job.text) }
+
+// Xabarning hamma maydonlari: rasm, kontakt, joylashuv va boshqalar.
+fn Ctx[S].message(self) -> Result[api.Message] {
+    if self.kind == "callback_query" {
+        let j = json.parse(self._job.body)?
+        return j.get("message").to()
+    }
+    return json.decode(self._job.body)
+}
+
+// Telegram `parse_mode: "HTML"` da maxsus belgilar.
+fn escape(text: str) -> str { return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+// ---- Polling ----
+
+enum Event { jobs(List[Job]), done(int), stop, fatal(str) }
+
+struct Poll { offset: int, limit: int, timeout: int, allowed_updates: List[str] }
+
+// Telegram'dan qaysi turlarni so'rash kerak.
+fn Bot[S]._allowed(self) -> List[str] {
+    var out = self.updates
+    if self._whens.len > 0 or self._otherwise.is_some() {
+        // Bu uchtasini Telegram ham faqat aniq so'ralganda beradi.
+        for k in api.updates() {
+            if not ["chat_member", "message_reaction", "message_reaction_count"].contains(k) { out.push(k) }
+        }
+    } else {
+        if self._commands.len + self._texts.len + self._contents.len > 0 { out.push("message") }
+        if self._buttons.len > 0 { out.push("callback_query") }
+    }
+    for k in self._kinds.keys() {
+        if not out.contains(k) { out.push(k) }
+    }
+    return out
+}
+
+// Botni ishga tushiradi. SIGTERM yoki Ctrl+C da boshlangan ishlar tugatilib qaytadi.
+fn Bot[S].run(self) -> Result[void] {
+    order_small_pages()
+    var b = self
+    b._prepare()?
+    b.api.client.run("deleteWebhook", json.encode({"drop_pending_updates": b.skip_old}))?
+    _log("@{b.me.username} ishlayapti")
+    return b._loop()
+}
+
+fn Bot[S]._prepare(inout self) -> Result[void] {
+    if self._wrong != "" { return err(self._wrong) }
+    let _ = os.stopping()
+    match self._get_me() {
+        ok(m) => { self.me = m }
+        err(e) => {
+            if e.code == 401 or e.code == 404 { return err("token noto'g'ri, @BotFather bergan tokenni tekshiring") }
+            return err(e)
+        }
+    }
+    if self._infos.len > 0 { self.api.client.run("setMyCommands", json.encode({"commands": self._infos}))? }
+    return ok()
+}
+
+fn Bot[S]._get_me(self) -> Result[Me] { return self.api.client.call("getMe", "\{\}") }
+
+fn Bot[S]._loop(self) -> Result[void] {
+    let most = max(1, self.workers)
+    let cap = max(100, self.queue)
+    // Kutayotgan ishlar `cap + 100` dan oshmaydi, shuning uchun `jobs.send` hech qachon to'xtamaydi.
+    let jobs: Channel[Job] = channel(cap + 100)
+    let events: Channel[Event] = channel(most + 4)
+    let more: Channel[bool] = channel(1)
+    spawn _poller(self.api.client, self.poll, self._allowed(), events, more)
+    spawn _watch(events)
+
+    // Band chatlar va ularning navbatda turgan xabarlari.
+    var busy: Map[int, List[Job]] = {}
+    var pending = 0
+    var running = 0
+    var opened = 0
+    var offset = 0
+    var hungry = false
+    var stopping = false
+    var fatal = ""
+    while not (stopping and pending == 0) {
+        match events.recv().unwrap() {
+            jobs(batch) => {
+                // To'xtash boshlangan: bular tasdiqlanmaydi, Telegram keyin yana beradi.
+                if stopping { continue }
+                for j in batch {
+                    offset = j.id + 1
+                    pending += 1
+                    if busy.has(j.key) {
+                        busy[j.key].push(j)
+                        continue
+                    }
+                    busy[j.key] = []
+                    running += 1
+                    if running > opened and opened < most {
+                        opened += 1
+                        spawn _worker(self, jobs, events)
+                    }
+                    jobs.send(j)
+                }
+                hungry = true
+            }
+            done(key) => {
+                pending -= 1
+                if busy[key].len > 0 {
+                    jobs.send(busy[key].remove(0))
+                } else {
+                    busy.remove(key)
+                    running -= 1
+                }
+            }
+            stop => { stopping = true }
+            fatal(why) => {
+                stopping = true
+                fatal = why
+            }
+        }
+        if hungry and pending < cap and not stopping {
+            hungry = false
+            more.send(true)
+        }
+    }
+    jobs.close()
+    if fatal != "" { return err(fatal) }
+    // Ishlangan xabarlar tasdiqlanadi, aks holda keyingi safar yana keladi.
+    if offset > 0 {
+        let _ = self.api.client.poll("getUpdates", json.encode({"offset": offset, "limit": 1, "timeout": 0}), 5.0)
+    }
+    _log("to'xtadi")
+    return ok()
+}
+
+fn _worker[S](b: Bot[S], jobs: Channel[Job], events: Channel[Event]) {
+    while some(j) = jobs.recv() {
+        let key = j.key
+        let _ = b._work(j)
+        events.send(Event.done(key))
+    }
+}
+
+fn _watch(events: Channel[Event]) {
+    while not os.stopping() { os.sleep(0.1) }
+    events.send(Event.stop)
+}
+
+fn _poller(c: client.Client, wait: int, allowed: List[str], events: Channel[Event], more: Channel[bool]) {
+    var offset = 0
+    var failed = 0
+    while not os.stopping() {
+        let body = json.encode(Poll(offset: offset, limit: 100, timeout: wait, allowed_updates: allowed))
+        match _fetch(c, body, float(wait + 15)) {
+            ok(batch) => {
+                if failed > 0 { _log("Telegram bilan aloqa tiklandi") }
+                failed = 0
+                if batch.len == 0 { continue }
+                offset = batch[batch.len - 1].id + 1
+                events.send(Event.jobs(batch))
+                if more.recv().is_none() { return }
+            }
+            err(e) => {
+                if os.stopping() { return }
+                if e.code == 401 or e.code == 404 {
+                    events.send(Event.fatal("token bekor qilingan: {e.message}"))
+                    return
+                }
+                if e.code == 409 { _log("shu token bilan boshqa bot ham ishlayapti, bittasini to'xtating: {e.message}") } else if failed == 0 { _log(e.message) }
+                failed += 1
+                client.pause(min(30.0, pow(2.0, float(min(failed, 6))) / 2.0))
+            }
+        }
+    }
+}
+
+fn _fetch(c: client.Client, body: str, timeout: float) -> Result[List[Job]] { return _jobs(c.poll("getUpdates", body, timeout)?) }

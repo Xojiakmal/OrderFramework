@@ -1,0 +1,148 @@
+// Tugmalar: xabar ostidagi (`inline`) va klaviatura o'rnidagi (`keys`) menyular.
+import json
+
+// Telegram tugma ma'lumotiga shuncha bayt beradi.
+let LIMIT = 64
+
+struct Menu {
+    _rows: List[List[json.Json]] = []
+    _keys: bool = false
+    _once: bool = false
+    _remove: bool = false
+    _hint: str = ""
+    // Birinchi xato: menyu yuborilayotganda qaytadi.
+    _wrong: str = ""
+}
+
+// Xabar ostidagi tugmalar. `add` shu qatorga, `row` yangi qatorga o'tadi.
+fn inline() -> Menu { return Menu() }
+
+// Klaviatura o'rnidagi tugmalar: bosilganda matni oddiy xabar bo'lib keladi.
+fn keys() -> Menu { return Menu(_keys: true) }
+
+fn Menu._put(inout self, x: json.Json) {
+    if self._rows.len == 0 { self._rows.push([]) }
+    self._rows[self._rows.len - 1].push(x)
+}
+
+// Yangi qator boshlaydi.
+fn Menu.row(inout self) {
+    if self._rows.len > 0 and self._rows[self._rows.len - 1].len > 0 { self._rows.push([]) }
+}
+
+// `b.press(nom, ...)` ga boradigan tugma.
+fn Menu.press(inout self, text: str, name: str) { self._data(text, _fit(name)) }
+
+// `b.button(nom, ...)` ga `data` bilan boradigan tugma.
+fn Menu.button[T: Json](inout self, text: str, name: str, data: T) { self._data(text, pack(name, data)) }
+
+fn Menu._data(inout self, text: str, data: Result[str]) {
+    if self._keys { self._fail("`{text}`: ma'lumotli tugma faqat `menu.inline()` da bo'ladi") }
+    match data {
+        ok(d) => { self._put({"text": text, "callback_data": d}) }
+        err(e) => { self._fail("`{text}` tugmasi: {e.message}") }
+    }
+}
+
+fn Menu._fail(inout self, why: str) {
+    if self._wrong == "" { self._wrong = why }
+}
+
+// Havola ochadigan tugma.
+fn Menu.link(inout self, text: str, url: str) {
+    if self._keys { self._fail("`{text}`: havola faqat `menu.inline()` da bo'ladi") }
+    self._put({"text": text, "url": url})
+}
+
+// Mini App ochadigan tugma.
+fn Menu.web(inout self, text: str, url: str) { self._put({"text": text, "web_app": {"url": url}}) }
+
+// Klaviatura tugmasi: matni xabar bo'lib keladi.
+fn Menu.text(inout self, text: str) {
+    if not self._keys { self._fail("`{text}`: matnli tugma faqat `menu.keys()` da bo'ladi") }
+    self._put({"text": text})
+}
+
+// Telefon raqamini so'raydigan klaviatura tugmasi.
+fn Menu.contact(inout self, text: str) { self._ask(text, "request_contact") }
+
+// Joylashuvni so'raydigan klaviatura tugmasi.
+fn Menu.location(inout self, text: str) { self._ask(text, "request_location") }
+
+fn Menu._ask(inout self, text: str, what: str) {
+    if not self._keys { self._fail("`{text}`: bunday tugma faqat `menu.keys()` da bo'ladi") }
+    var x: Map[str, json.Json] = {"text": text}
+    x[what] = true
+    self._put(x)
+}
+
+// Telegram hujjatidagi istalgan boshqa tugma.
+fn Menu.raw(inout self, x: json.Json) { self._put(x) }
+
+// Klaviatura bir marta bosilgach yopiladi.
+fn Menu.once(inout self) { self._once = true }
+
+// Klaviatura ochiq paytda yozish maydonidagi kulrang matn.
+fn Menu.hint(inout self, text: str) { self._hint = text }
+
+// `reply_markup` qiymati.
+fn Menu.json(self) -> Result[json.Json] {
+    if self._wrong != "" { return err(self._wrong) }
+    if self._remove { return ok({"remove_keyboard": true}) }
+    let rows = self._rows.filter(fn(r) => r.len > 0)
+    if not self._keys { return ok({"inline_keyboard": rows}) }
+    var x: Map[str, json.Json] = {"keyboard": rows, "resize_keyboard": true}
+    if self._once { x["one_time_keyboard"] = true }
+    if self._hint != "" { x["input_field_placeholder"] = self._hint }
+    return ok(x)
+}
+
+// Klaviaturani olib tashlaydi: `c.reply_with("Rahmat", menu.remove())`.
+fn remove() -> Menu { return Menu(_keys: true, _remove: true) }
+
+// Bir sahifadagi elementlar va ularning ostidagi "oldingi, keyingi" tugmalari.
+struct Page { at: int, pages: int, from: int, to: int }
+
+// `total` ta elementning `at`-sahifasi (0 dan), har birida `size` tadan: `xs.slice(p.from, p.to)`.
+fn page(total: int, size: int, at: int) -> Page {
+    let n = max(1, (total + size - 1) / size)
+    let i = max(0, min(at, n - 1))
+    return Page(at: i, pages: n, from: min(total, i * size), to: min(total, (i + 1) * size))
+}
+
+struct Turn { page: int }
+
+// Sahifa tugmalari: `b.button(nom, ...)` ga `menu.Turn` keladi. Bitta sahifa bo'lsa, hech narsa qo'shilmaydi.
+fn Menu.pages(inout self, name: str, p: Page) {
+    if p.pages < 2 { return }
+    self.row()
+    if p.at > 0 { self.button("‹", name, Turn(page: p.at - 1)) }
+    self.button("{p.at + 1} / {p.pages}", name, Turn(page: p.at))
+    if p.at < p.pages - 1 { self.button("›", name, Turn(page: p.at + 1)) }
+    self.row()
+}
+
+// Tugma ma'lumoti: `nom:` va struct qiymatlari ketma-ket, maydon nomlarisiz.
+fn pack[T: Json](name: str, data: T) -> Result[str] {
+    if name.contains(":") { return err("nomda `:` bo'lmasin: {name}") }
+    let j: json.Json = data
+    let all = json.encode(j.as_map().or_err("ma'lumot struct bo'lsin")?.values())
+    return _fit("{name}:{all.slice(1, all.len - 1)}")
+}
+
+fn _fit(s: str) -> Result[str] {
+    if s.len > LIMIT { return err("ma'lumot {s.len} bayt, ko'pi bilan {LIMIT} bo'ladi: {s}") }
+    return ok(s)
+}
+
+// `pack` ning teskarisi, `name:` dan keyingi qismi uchun.
+fn unpack[T: Json](text: str) -> Result[T] {
+    let of: Option[T] = none
+    let names: List[str] = json.decode("[{json.names(of)}]")?
+    let values: List[json.Json] = json.decode("[{text}]")?
+    if names.len != values.len { return err("tugma eskirgan") }
+    var m: Map[str, json.Json] = {}
+    for i, n in names { m[n] = values[i] }
+    let j: json.Json = m
+    return j.to()
+}

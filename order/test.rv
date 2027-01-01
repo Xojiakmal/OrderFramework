@@ -1,0 +1,155 @@
+// Botni Telegram'siz sinash: `raven test` bloklarida foydalanuvchi bo'lib yoziladi va tugma bosiladi.
+import json
+import order/api
+import order/bot
+
+// Bot Telegram'ga yuborgan so'rov.
+struct Call { method: str, body: json.Json }
+
+// Bot bilan bitta suhbat. Handler xato qaytarsa, `send`, `press` va boshqalar ham shu xatoni qaytaradi.
+struct Chat[S] {
+    bot: bot.Bot[S]
+    // Yozayotgan odam. Guruhni sinash uchun `chat` ni manfiy, `type` ni "supergroup" qiling.
+    user: int = 7
+    name: str = "Ali"
+    username: str = "ali"
+    lang: str = "uz"
+    chat: int = 7
+    type: str = "private"
+    // Oxirgi harakatdan keyin bot yuborgan so'rovlar.
+    calls: List[Call] = []
+    _answers: Map[str, str] = {}
+    _errors: Map[str, Error] = {}
+    _menu: json.Json = json.Json.null
+    _menu_id: int = 0
+    _update: int = 1
+    _message: int = 1
+}
+
+// `b`: handler'lari berilgan, lekin `run` qilinmagan bot.
+fn chat[S](b: bot.Bot[S]) -> Chat[S] {
+    var x = b
+    if x.me.username == "" { x.me = bot.Me(id: 1, first_name: "Test", username: "test_bot") }
+    return Chat(bot: x)
+}
+
+// Metodning javobi: `t.answer("getFile", file)`. Berilmasa, xabar yuboruvchilar xabar, qolganlari `true` qaytaradi.
+fn Chat[S].answer[T: Json](inout self, method: str, result: T) {
+    self._errors.remove(method)
+    self._answers[method] = json.encode(result)
+}
+
+// Metod xato qaytarsin: `t.fail("sendMessage", 403, "Forbidden: bot was blocked by the user")`.
+fn Chat[S].fail(inout self, method: str, code: int, text: str) { self._errors[method] = Error(message: "{method}: {text}", code: code) }
+
+// Foydalanuvchi matn yozadi.
+fn Chat[S].send(inout self, text: str) -> Result[void] { return self.send_with({"text": text}) }
+
+// Rasm, kontakt va boshqa xabar: `t.send_with(\{"contact": ...\})`.
+fn Chat[S].send_with(inout self, fields: Map[str, json.Json]) -> Result[void] {
+    self._message += 1
+    var m: Map[str, json.Json] = {"message_id": self._message, "date": 1767225600, "chat": self._chat(), "from": self._from()}
+    for k, v in fields { m[k] = v }
+    return self.update("message", m)
+}
+
+// Oxirgi menyudagi tugmani yozuvi bo'yicha bosadi.
+fn Chat[S].press(inout self, text: str) -> Result[void] {
+    self.calls = []
+    for row in self._rows() {
+        for b in row.as_list().or_else([]) {
+            if b.get("text").as_str().or_else("") != text { continue }
+            if self._menu.get("keyboard").as_list().is_some() { return self.send(text) }
+            match b.get("callback_data").as_str() {
+                some(d) => { return self.press_data(d) }
+                none => { return err("`{text}` tugmasi botga ma'lumot yubormaydi") }
+            }
+        }
+    }
+    return err("`{text}` tugmasi yo'q, borlari: {self.buttons().join(", ")}")
+}
+
+// Eski yoki buzilgan tugmani sinash uchun: ma'lumotni o'zingiz berasiz.
+fn Chat[S].press_data(inout self, data: str) -> Result[void] {
+    let m: json.Json = {"message_id": self._menu_id, "date": 1767225600, "chat": self._chat(), "text": "menyu"}
+    return self.update("callback_query", {"id": "q{self._update}", "from": self._from(), "chat_instance": "1", "message": m, "data": data})
+}
+
+// Istalgan yangilanish: `t.update("inline_query", \{...\})`.
+fn Chat[S].update(inout self, kind: str, body: Map[str, json.Json]) -> Result[void] {
+    self._update += 1
+    var u: Map[str, json.Json] = {"update_id": self._update}
+    u[kind] = body
+    let sent: Channel[Call] = channel(10000)
+    let ids: Channel[int] = channel(1)
+    ids.send(self._message)
+    let answers = self._answers
+    let errors = self._errors
+    let where = self._chat()
+    var b = self.bot
+    b.api.client = b.api.client.with_fake(fn(method: str, text: str) -> Result[str] {
+        let j = json.parse(text)?
+        sent.send(Call(method: method, body: j))
+        if errors.has(method) { return err(errors[method]) }
+        if answers.has(method) { return ok(answers[method]) }
+        if not (method.starts_with("send") or method.starts_with("edit") or method == "copyMessage" or method == "forwardMessage") or method == "sendChatAction" { return ok("true") }
+        var id = ids.recv().unwrap()
+        let edit = method.starts_with("edit")
+        if not edit { id += 1 }
+        ids.send(id)
+        let m: json.Json = {"message_id": if edit { j.get("message_id").as_int().or_else(id) } else { id }, "date": 1767225600, "chat": where, "text": j.get("text").as_str().or_else("")}
+        return ok(json.encode(if method == "sendMediaGroup" { [m] } else { m }))
+    })
+    let r = b.handle(json.encode(u))
+    self.calls = []
+    var id = self._message
+    while some(c) = sent.try_recv() {
+        self.calls.push(c)
+        if c.method.starts_with("edit") {
+            if c.body.get("message_id").as_int().or_else(0) == self._menu_id { self._menu = c.body.get("reply_markup") }
+        } else if c.method.starts_with("send") and c.method != "sendChatAction" {
+            id += 1
+            if c.body.get("reply_markup") != json.Json.null {
+                self._menu = c.body.get("reply_markup")
+                self._menu_id = id
+            }
+        }
+    }
+    self._message = ids.recv().unwrap()
+    return r
+}
+
+fn Chat[S]._chat(self) -> json.Json { return {"id": self.chat, "type": self.type, "first_name": self.name} }
+
+fn Chat[S]._from(self) -> json.Json { return {"id": self.user, "is_bot": false, "first_name": self.name, "username": self.username, "language_code": self.lang} }
+
+fn Chat[S]._rows(self) -> List[json.Json] {
+    match self._menu.get("inline_keyboard").as_list() {
+        some(rows) => { return rows }
+        none => { return self._menu.get("keyboard").as_list().or_else([]) }
+    }
+}
+
+// Oxirgi menyudagi tugmalar yozuvi.
+fn Chat[S].buttons(self) -> List[str] {
+    var out: List[str] = []
+    for row in self._rows() {
+        for b in row.as_list().or_else([]) { out.push(b.get("text").as_str().or_else("")) }
+    }
+    return out
+}
+
+// Oxirgi harakatdan keyin bot yozgan yoki o'zgartirgan matnlar, tugma javoblari ham.
+fn Chat[S].texts(self) -> List[str] {
+    var out: List[str] = []
+    for c in self.calls {
+        match c.body.get("text").as_str() {
+            some(t) => { out.push(t) }
+            none => {}
+        }
+    }
+    return out
+}
+
+// Ularning oxirgisi, bot jim tursa "".
+fn Chat[S].text(self) -> str { return self.texts().last().or_else("") }

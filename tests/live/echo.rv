@@ -1,0 +1,9 @@
+import order/bot
+
+fn echo(c: bot.Ctx[int]) -> Result[void] { return c.reply(c.text) }
+
+fn main() -> Result[void] {
+    var b = bot.new(0)?
+    b.otherwise(echo)
+    return b.run()
+}

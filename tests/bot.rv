@@ -1,0 +1,210 @@
+// Yo'naltirish, middleware, xatolar va tugmalar: tarmoqsiz.
+import json
+import order/api
+import order/bot
+import order/client
+import order/menu
+import order/test
+
+struct State { shop: str }
+struct Buy { id: int, size: str }
+
+fn start(c: bot.Ctx[State]) -> Result[void] {
+    var m = menu.inline()
+    m.button("Olma", "buy", Buy(id: 5, size: "katta:1, \"a\""))
+    m.press("Yopish", "close")
+    m.row()
+    m.link("Sayt", "https://example.com")
+    return c.reply_with("{c.state.shop}: salom, {c.name}! [{c.args}]", m)
+}
+
+fn buy(c: bot.Ctx[State], b: Buy) -> Result[void] { return c.edit("Olindi {b.id} {b.size}") }
+
+fn close(c: bot.Ctx[State]) -> Result[void] {
+    c.alert("Yopildi")?
+    c.answer("ikkinchisi yuborilmaydi")?
+    return c.delete()
+}
+
+fn photo(c: bot.Ctx[State]) -> Result[void] {
+    let m = c.message()?
+    return c.reply("rasm {m.photo.unwrap().len} ta, yozuv: {c.text}")
+}
+
+fn list(c: bot.Ctx[State], t: menu.Turn) -> Result[void] {
+    let p = menu.page(7, 3, t.page)
+    var m = menu.inline()
+    m.pages("list", p)
+    return c.edit_with("{p.from}..{p.to}", m)
+}
+
+fn show(c: bot.Ctx[State]) -> Result[void] {
+    var m = menu.inline()
+    m.pages("list", menu.page(7, 3, 0))
+    let id = c.send("0..3", m)?
+    return c.reply("xabar raqami {id > 0}")
+}
+
+fn keys(c: bot.Ctx[State]) -> Result[void] {
+    var m = menu.keys()
+    m.text("Savat")
+    m.contact("Raqamim")
+    m.once()
+    m.hint("Tanlang")
+    return c.reply_with("Klaviatura", m)
+}
+
+fn long(c: bot.Ctx[State]) -> Result[void] {
+    var m = menu.inline()
+    m.button("Uzun", "buy", Buy(id: 1, size: "x".repeat(60)))
+    return c.reply_with("yetib bormaydi", m)
+}
+
+fn logged(c: bot.Ctx[State], next: bot.Next[State]) -> Result[void] {
+    print("  > {c.kind}")
+    let r = next.run(c)
+    print("  < {r.is_ok()}")
+    return r
+}
+
+fn gate(c: bot.Ctx[State], next: bot.Next[State]) -> Result[void] {
+    if c.user == 666 { return c.reply("Sizga ruxsat yo'q") }
+    return next.run(c)
+}
+
+fn make() -> bot.Bot[State] {
+    var b = bot.with(client.Client(token: "SIR"), State(shop: "Do'kon"))
+    b.command("start", start)
+    b.command("/list", show)
+    b.command("keys", keys)
+    b.command("long", long)
+    b.command("panic", fn(c: bot.Ctx[State]) -> Result[void] {
+        let xs: List[int] = []
+        return c.reply("{xs[3]}")
+    })
+    b.command("html", fn(c: bot.Ctx[State]) -> Result[void] { return c.reply("<b>{bot.escape("<Ali & Vali>")}</b>") })
+    b.command("bye", fn(c: bot.Ctx[State]) -> Result[void] { return c.reply_with("Xayr", menu.remove()) })
+    b.command("wait", fn(c: bot.Ctx[State]) -> Result[void] { return c.action("typing") })
+    b.command("dice", fn(c: bot.Ctx[State]) -> Result[void] {
+        let m = c.api.send_message(api.SendMessage(chat_id: c.chat, text: "to'liq metod"))?
+        return c.reply("{m.chat.id} {m.text}")
+    })
+    b.text("Savat", fn(c: bot.Ctx[State]) -> Result[void] { return c.reply("Savat bo'sh") })
+    b.button("buy", buy)
+    b.button("list", list)
+    b.press("close", close)
+    b.on("photo", photo)
+    b.on("contact", fn(c: bot.Ctx[State]) -> Result[void] { return c.reply("raqam {c.message()?.contact.unwrap().phone_number}") })
+    b.on("inline_query", fn(c: bot.Ctx[State]) -> Result[void] {
+        print("  inline {c.text} {c.query_id} {c.user} {c.chat}")
+        return c.reply("chat yo'q")
+    })
+    b.when(fn(c: bot.Ctx[State]) -> bool { return c.text.contains("narx") }, fn(c: bot.Ctx[State]) -> Result[void] { return c.reply("Narxi 5 so'm") })
+    b.otherwise(fn(c: bot.Ctx[State]) -> Result[void] { return c.reply("Tushunmadim: {c.kind} {c.text}") })
+    return b
+}
+
+fn show_calls(name: str, t: test.Chat[State], r: Result[void]) {
+    let why = match r {
+        ok() => "ok"
+        err(e) => "xato {e.code}: {e.message}"
+    }
+    print("{name}: {why}")
+    for c in t.calls { print("  {c.method} {json.encode(c.body)}") }
+}
+
+fn wrong(name: str, b: bot.Bot[State]) {
+    match b.handle("""{"update_id":1}""") {
+        ok() => print("{name}: xato chiqmadi")
+        err(e) => print("{name}: {e.message}")
+    }
+}
+
+fn main() -> Result[void] {
+    var t = test.chat(make())
+    for text in ["/start", "/START@Test_Bot  42 a", "/start@boshqa_bot", "/start\nqator", "/yoq", "Savat", "savat", "narx?", "/panic", "/html", "/wait", "/dice", "/long", "/keys"] {
+        let r = t.send(text)
+        show_calls(text, t, r)
+    }
+    print(t.buttons())
+    var r = t.press("Savat")
+    show_calls("press Savat", t, r)
+    r = t.send("/bye")
+    show_calls("/bye", t, r)
+
+    print("-- tugmalar")
+    t.send("/start")?
+    print(t.buttons(), t.text())
+    r = t.press("Olma")
+    show_calls("Olma", t, r)
+    print(t.buttons())
+    r = t.press("Olma")
+    show_calls("Olma yana", t, r)
+    t.send("/start")?
+    r = t.press("Yopish")
+    show_calls("Yopish", t, r)
+    r = t.press("Sayt")
+    show_calls("Sayt", t, r)
+    for data in ["buy:1", "buy:\"a\",1", "buy", "buy:1,\"a\",2", "buy:]", "begona:1"] {
+        r = t.press_data(data)
+        show_calls(data, t, r)
+    }
+    t.send("/list")?
+    print(t.buttons(), t.texts())
+    t.press("›")?
+    print(t.buttons(), t.texts())
+    t.press("›")?
+    print(t.buttons(), t.texts())
+    t.press("‹")?
+    print(t.buttons(), t.texts())
+
+    print("-- turlar")
+    r = t.send_with({"photo": [{"file_id": "a", "file_unique_id": "b", "width": 1, "height": 2}], "caption": "qalay \\\" \{"})
+    show_calls("photo", t, r)
+    r = t.send_with({"contact": {"phone_number": "+998", "first_name": "Ali"}})
+    show_calls("contact", t, r)
+    r = t.update("inline_query", {"id": "55", "from": {"id": 9, "is_bot": false, "first_name": "Vali"}, "query": "olma", "offset": ""})
+    show_calls("inline", t, r)
+    r = t.update("yangi_tur", {"from": {"id": 9}, "text": 5})
+    show_calls("noma'lum tur", t, r)
+    r = t.send_with({"text": "mavzu", "message_thread_id": 77, "is_topic_message": true, "business_connection_id": "biz"})
+    show_calls("mavzu", t, r)
+
+    print("-- middleware, xatolar")
+    var b = make()
+    b.parse_mode = "HTML"
+    b.use(logged)
+    b.use(gate)
+    b.on_error(fn(c: bot.Ctx[State], e: Error) -> Result[void] { return c.reply("Xato: {e.message}") })
+    t = test.chat(b)
+    for text in ["/html", "/panic"] {
+        r = t.send(text)
+        show_calls(text, t, r)
+    }
+    t.fail("sendMessage", 403, "Forbidden: bot was blocked by the user")
+    r = t.send("/start")
+    show_calls("bloklangan", t, r)
+    t = test.chat(b)
+    t.user = 666
+    r = t.send("/start")
+    show_calls("ruxsatsiz", t, r)
+
+    print("-- ro'yxatdan o'tkazish")
+    b = make()
+    b.command("START", start)
+    wrong("ikki marta", b)
+    b = make()
+    b.on("rasm", photo)
+    wrong("tur", b)
+    b = make()
+    b.command("a b", start)
+    wrong("nom", b)
+    wrong("butun", make())
+    for bad in ["", "[]", "\{", """{"update_id":1,"message":{"text":"a}""", """{"update_id":1,"message":5}"""] {
+        match make().handle(bad) {
+            ok() => print("`{bad}` ok")
+            err(e) => print("`{bad}` {e.message}")
+        }
+    }
+    return ok()
+}

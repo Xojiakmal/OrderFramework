@@ -1,0 +1,26 @@
+// `run.py` soxta serverda sinaydigan bot.
+import json
+import order/api
+import order/bot
+import order/client
+import os
+
+fn answer(c: bot.Ctx[int]) -> Result[void] {
+    let p = c.text.split(" ")
+    if p[0] == "kut" { os.sleep(p[1].to_float().or_else(0.0)) }
+    if p[0] == "panic" { panic("ataylab") }
+    if p[0] == "fayl" {
+        let _ = c.api.attach("f", client.text_file("a \"b\".txt", "salom\r\n--x")).send_document(api.SendDocument(chat_id: c.chat, document: "attach://f", caption: some("yozuv {c.chat}")))?
+        return ok()
+    }
+    return c.reply(c.text)
+}
+
+fn main() -> Result[void] {
+    var b = bot.new(0)?
+    b.workers = os.env("WORKERS").or_else("64").to_int().or_else(64)
+    b.queue = os.env("QUEUE").or_else("1000").to_int().or_else(1000)
+    b.describe("start", "Boshlash")
+    b.otherwise(answer)
+    return b.run()
+}

@@ -1,0 +1,112 @@
+/start: ok
+  sendMessage {"chat_id":7,"text":"Do'kon: salom, Ali! []","reply_markup":{"inline_keyboard":[[{"text":"Olma","callback_data":"buy:5,\"katta:1, \\\"a\\\"\""},{"text":"Yopish","callback_data":"close"}],[{"text":"Sayt","url":"https://example.com"}]]}}
+/START@Test_Bot  42 a: ok
+  sendMessage {"chat_id":7,"text":"Do'kon: salom, Ali! [42 a]","reply_markup":{"inline_keyboard":[[{"text":"Olma","callback_data":"buy:5,\"katta:1, \\\"a\\\"\""},{"text":"Yopish","callback_data":"close"}],[{"text":"Sayt","url":"https://example.com"}]]}}
+/start@boshqa_bot: ok
+/start
+qator: ok
+  sendMessage {"chat_id":7,"text":"Do'kon: salom, Ali! [qator]","reply_markup":{"inline_keyboard":[[{"text":"Olma","callback_data":"buy:5,\"katta:1, \\\"a\\\"\""},{"text":"Yopish","callback_data":"close"}],[{"text":"Sayt","url":"https://example.com"}]]}}
+/yoq: ok
+  sendMessage {"chat_id":7,"text":"Tushunmadim: message /yoq"}
+Savat: ok
+  sendMessage {"chat_id":7,"text":"Savat bo'sh"}
+savat: ok
+  sendMessage {"chat_id":7,"text":"Tushunmadim: message savat"}
+narx?: ok
+  sendMessage {"chat_id":7,"text":"Narxi 5 so'm"}
+panic: indeks chegaradan tashqarida: 3, uzunlik 0
+tests/bot.rv:83
+order: message 10: indeks chegaradan tashqarida: 3, uzunlik 0
+tests/bot.rv:83
+/panic: xato 0: indeks chegaradan tashqarida: 3, uzunlik 0
+tests/bot.rv:83
+/html: ok
+  sendMessage {"chat_id":7,"text":"<b>&lt;Ali &amp; Vali&gt;</b>"}
+/wait: ok
+  sendChatAction {"chat_id":7,"action":"typing"}
+/dice: ok
+  sendMessage {"chat_id":7,"text":"to'liq metod"}
+  sendMessage {"chat_id":7,"text":"7 some(\"to'liq metod\")"}
+order: message 14: `Uzun` tugmasi: ma'lumot 68 bayt, ko'pi bilan 64 bo'ladi: buy:1,"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+/long: xato 0: `Uzun` tugmasi: ma'lumot 68 bayt, ko'pi bilan 64 bo'ladi: buy:1,"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+/keys: ok
+  sendMessage {"chat_id":7,"text":"Klaviatura","reply_markup":{"keyboard":[[{"text":"Savat"},{"text":"Raqamim","request_contact":true}]],"resize_keyboard":true,"one_time_keyboard":true,"input_field_placeholder":"Tanlang"}}
+["Savat", "Raqamim"]
+press Savat: ok
+  sendMessage {"chat_id":7,"text":"Savat bo'sh"}
+/bye: ok
+  sendMessage {"chat_id":7,"text":"Xayr","reply_markup":{"remove_keyboard":true}}
+-- tugmalar
+["Olma", "Yopish", "Sayt"] Do'kon: salom, Ali! []
+Olma: ok
+  editMessageText {"chat_id":7,"message_id":32,"text":"Olindi 5 katta:1, \"a\""}
+  answerCallbackQuery {"callback_query_id":"q18"}
+[]
+Olma yana: xato 0: `Olma` tugmasi yo'q, borlari: 
+Yopish: ok
+  answerCallbackQuery {"callback_query_id":"q20","text":"Yopildi","show_alert":true}
+  deleteMessage {"chat_id":7,"message_id":34}
+Sayt: xato 0: `Sayt` tugmasi botga ma'lumot yubormaydi
+buy:1: ok
+  answerCallbackQuery {"callback_query_id":"q21","text":"Bu tugma eskirgan"}
+buy:"a",1: ok
+  answerCallbackQuery {"callback_query_id":"q22","text":"Bu tugma eskirgan"}
+buy: ok
+  answerCallbackQuery {"callback_query_id":"q23","text":"Bu tugma eskirgan"}
+buy:1,"a",2: ok
+  answerCallbackQuery {"callback_query_id":"q24","text":"Bu tugma eskirgan"}
+buy:]: ok
+  answerCallbackQuery {"callback_query_id":"q25","text":"Bu tugma eskirgan"}
+begona:1: ok
+  sendMessage {"chat_id":7,"text":"Tushunmadim: callback_query "}
+  answerCallbackQuery {"callback_query_id":"q26"}
+["1 / 3", "›"] ["0..3", "xabar raqami true"]
+["‹", "2 / 3", "›"] ["3..6"]
+["‹", "3 / 3"] ["6..7"]
+["‹", "2 / 3", "›"] ["3..6"]
+-- turlar
+photo: ok
+  sendMessage {"chat_id":7,"text":"rasm 1 ta, yozuv: qalay \\\" {"}
+contact: ok
+  sendMessage {"chat_id":7,"text":"raqam +998"}
+  inline olma 55 9 0
+order: inline_query 34: `inline_query` da chat yo'q, javob yuborib bo'lmaydi
+inline: xato 0: `inline_query` da chat yo'q, javob yuborib bo'lmaydi
+order: yangi_tur 35: `yangi_tur` da chat yo'q, javob yuborib bo'lmaydi
+noma'lum tur: xato 0: `yangi_tur` da chat yo'q, javob yuborib bo'lmaydi
+mavzu: ok
+  sendMessage {"business_connection_id":"biz","chat_id":7,"message_thread_id":77,"text":"Tushunmadim: message mavzu"}
+-- middleware, xatolar
+  > message
+  < true
+/html: ok
+  sendMessage {"chat_id":7,"text":"<b>&lt;Ali &amp; Vali&gt;</b>","parse_mode":"HTML"}
+  > message
+panic: indeks chegaradan tashqarida: 3, uzunlik 0
+tests/bot.rv:83
+/panic: xato 0: indeks chegaradan tashqarida: 3, uzunlik 0
+tests/bot.rv:83
+  sendMessage {"chat_id":7,"text":"Xato: indeks chegaradan tashqarida: 3, uzunlik 0\ntests/bot.rv:83","parse_mode":"HTML"}
+  > message
+  < false
+order: on_error: sendMessage: Forbidden: bot was blocked by the user
+bloklangan: xato 403: sendMessage: Forbidden: bot was blocked by the user
+  sendMessage {"chat_id":7,"text":"Do'kon: salom, Ali! []","parse_mode":"HTML","reply_markup":{"inline_keyboard":[[{"text":"Olma","callback_data":"buy:5,\"katta:1, \\\"a\\\"\""},{"text":"Yopish","callback_data":"close"}],[{"text":"Sayt","url":"https://example.com"}]]}}
+  sendMessage {"chat_id":7,"text":"Xato: sendMessage: Forbidden: bot was blocked by the user","parse_mode":"HTML"}
+  > message
+  < true
+ruxsatsiz: ok
+  sendMessage {"chat_id":7,"text":"Sizga ruxsat yo'q","parse_mode":"HTML"}
+-- ro'yxatdan o'tkazish
+ikki marta: /start ikki marta berilgan
+tur: bunday tur yo'q: `rasm`
+nom: buyruq nomi noto'g'ri: `a b`
+order:  1: `` da chat yo'q, javob yuborib bo'lmaydi
+butun: `` da chat yo'q, javob yuborib bo'lmaydi
+`` yangilanish JSON obyekt emas
+`[]` yangilanish JSON obyekt emas
+`{` yangilanish buzilgan
+`{"update_id":1,"message":{"text":"a}` yangilanish buzilgan
+order: message 1: `message` da chat yo'q, javob yuborib bo'lmaydi
+`{"update_id":1,"message":5}` `message` da chat yo'q, javob yuborib bo'lmaydi
+kod 0
