@@ -10,10 +10,12 @@ PY = f"{HERE}/rivals/.venv/bin/python"
 JS = f"{HERE}/rivals"
 # Buyruq va xabarlar soni: har sinov bir necha soniya ketadi.
 BOTS = {
-    "order": (["{d}/order"], 40000),
+    "order": (["{d}/order"], 100000),
     "aiogram": ([PY, f"{JS}/aiogram_bot.py"], 5000),
     "ptb": ([PY, f"{JS}/ptb_bot.py"], 2500),
     "grammy": (["node", f"{JS}/grammy_bot.js"], 10000),
+    # Runner'siz: xabarlar bittalab ishlanadi, tarmoq kutilmaydigan sinovda ba'zan tezroq.
+    "grammy-1": (["env", "PLAIN=1", "node", f"{JS}/grammy_bot.js"], 10000),
     "telegraf": (["node", f"{JS}/telegraf_bot.js"], 10000),
 }
 

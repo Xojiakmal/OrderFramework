@@ -153,7 +153,7 @@ fn Client.pause(self, seconds: float) {
 }
 
 fn Client._once(self, method: str, body: str, timeout: float) -> Result[http.Response] {
-    let r = if self._files.len == 0 { http.request("POST", self._url(method), {"Content-Type": "application/json"}, body, timeout) } else { self._upload(method, body, timeout) }
+    let r = if self._files.len == 0 { http.direct("POST", self._url(method), {"Content-Type": "application/json"}, body, timeout) } else { self._upload(method, body, timeout) }
     match r {
         ok(x) => return ok(x)
         err(e) => return err(Error(message: "{method}: {self.hide(e.message)}", code: e.code))

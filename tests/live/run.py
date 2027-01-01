@@ -266,7 +266,15 @@ def test_cast(d):
         t.fail("sendMessage", 403, "Forbidden: bot was blocked by the user", times=3)
         t.fail("sendMessage", 400, "Bad Request: chat not found", times=2)
         t.fail("sendMessage", 429, "Too Many Requests: retry after 1", times=1, retry_after=1)
-        until(lambda: t.texts().count("yangilik") > 120)
+
+        def sent():
+            each = {}
+            for c in t.log():
+                if c["body"]["text"] == "yangilik":
+                    each[c["body"]["chat_id"]] = each.get(c["body"]["chat_id"], 0) + 1
+            return each
+        # 429 olgani qayta yuborilgach o'ldiriladi.
+        until(lambda: len(sent()) > 120 and max(sent().values()) == 2)
         t.bot.kill()
         t.bot.wait()
         t.start()
@@ -287,11 +295,8 @@ def test_cast(d):
         v = {k: int(x) for k, x in re.findall(r"(\w+): (\d+)", got)}
         assert v["total"] == n and v["waiting"] == 0 and v["blocked"] == 3 and v["failed"] == 2 and "finished: true" in got, got
         assert v["sent"] + v["unknown"] == n - 5 and 1 <= v["unknown"] <= 33, got
-        each = {}
-        for c in t.log():
-            if c["body"]["text"] == "yangilik":
-                each[c["body"]["chat_id"]] = each.get(c["body"]["chat_id"], 0) + 1
-        # Faqat 429 olgani qayta so'raladi. O'lim paytida belgilangani yuborilmay qolishi mumkin: u "noma'lum" hisobida.
+        each = sent()
+        # Faqat 429 olgani qayta so'raladi, javobsiz uzilgani emas. O'lim paytida belgilangani yuborilmay qolishi mumkin: u "noma'lum" hisobida.
         assert sum(x - 1 for x in each.values()) == 1, each
         assert n - len(each) <= v["unknown"], (n - len(each), got)
 
