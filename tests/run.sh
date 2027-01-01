@@ -26,6 +26,6 @@ one() {
     fi
 }
 for t; do one "$t" & done
-if [ -n "$live" ]; then { timeout 100 python3 tests/live/run.py || echo live >> "$T/bad"; } & fi
+if [ -n "$live" ]; then { timeout 300 python3 tests/live/run.py || { echo "- live (kod $?, 124: vaqt tugadi)"; echo live >> "$T/bad"; }; } & fi
 wait
 [ ! -f "$T/bad" ]

@@ -1,0 +1,137 @@
+// Ro'yxatdan o'tish: ism, yosh, telefon raqami va tasdiqlash. Chala qolgan suhbat bot qayta yonganda davom etadi.
+// Ishga tushirish: BOT_TOKEN=... raven examples/registration/main.rv
+import json
+import order/bot
+import order/env
+import order/menu
+import order/test
+import sql
+
+struct State { db: sql.Db }
+struct Form { name: str = "", age: int = 0, phone: str = "" }
+struct Person { name: str, age: int, phone: str }
+
+fn open(url: str) -> Result[State] {
+    let db = sql.open(url)?
+    db.exec("create table if not exists people (id bigint primary key, name text not null, age int not null, phone text not null)", [])?
+    return ok(State(db: db))
+}
+
+fn start(c: bot.Ctx[State]) -> Result[void] {
+    let old: List[Person] = c.state.db.select("select name, age, phone from people where id = ?", [c.user])?
+    if old.len > 0 { return c.reply("{old[0].name}, siz ro'yxatdan o'tgansiz. Qaytadan: /new") }
+    return again(c)
+}
+
+fn again(c: bot.Ctx[State]) -> Result[void] {
+    c.go("name", Form())?
+    return c.reply_with("Ismingiz nima? Bekor qilish: /cancel", menu.remove())
+}
+
+fn cancel(c: bot.Ctx[State]) -> Result[void] {
+    c.done()?
+    return c.reply_with("Bekor qilindi.", menu.remove())
+}
+
+fn name(c: bot.Ctx[State], f: Form) -> Result[void] {
+    let text = c.text.trim()
+    if text.len < 2 or text.len > 100 { return c.reply("Ismingizni yozing.") }
+    var x = f
+    x.name = text
+    c.go("age", x)?
+    return c.reply("Yoshingiz nechada?")
+}
+
+fn age(c: bot.Ctx[State], f: Form) -> Result[void] {
+    let n = c.text.trim().to_int().or_else(0)
+    if n < 5 or n > 120 { return c.reply("Yoshingizni son bilan yozing, masalan 25.") }
+    var x = f
+    x.age = n
+    c.go("phone", x)?
+    var m = menu.keys()
+    m.contact("Raqamni yuborish")
+    m.once()
+    return c.reply_with("Telefon raqamingizni pastdagi tugma bilan yuboring.", m)
+}
+
+fn phone(c: bot.Ctx[State], f: Form) -> Result[void] {
+    match c.message()?.contact {
+        some(p) => {
+            // Boshqa odamning kontakti ham yuborilishi mumkin.
+            if p.user_id.or_else(0) != c.user { return c.reply("O'zingizning raqamingiz kerak.") }
+            var x = f
+            x.phone = p.phone_number
+            c.go("confirm", x)?
+            c.reply_with("Raqam olindi.", menu.remove())?
+            var m = menu.inline()
+            m.press("To'g'ri", "save")
+            m.press("Qaytadan", "again")
+            return c.reply_with("{x.name}, {x.age} yosh, {x.phone}. To'g'rimi?", m)
+        }
+        none => { return c.reply("Pastdagi tugmani bosing.") }
+    }
+}
+
+fn save(c: bot.Ctx[State]) -> Result[void] {
+    let form: Option[Form] = c.form()?
+    match form {
+        some(f) => {
+            if f.phone == "" { return c.answer("Avval savollarga javob bering") }
+            c.state.db.tx(_replace, [c.user, f.name, f.age, f.phone])?
+            c.done()?
+            return c.edit("Ro'yxatdan o'tdingiz, {f.name}!")
+        }
+        none => { return c.answer("Bu savol eskirgan, /start bosing") }
+    }
+}
+
+fn _replace(db: sql.Db, row: List[json.Json]) -> Result[void] {
+    db.exec("delete from people where id = ?", [row[0]])?
+    db.exec("insert into people (id, name, age, phone) values (?, ?, ?, ?)", row)?
+    return ok()
+}
+
+fn build(b: bot.Bot[State]) -> Result[bot.Bot[State]] {
+    var x = b
+    x.database(x.state.db)?
+    x.describe("start", "Ro'yxatdan o'tish")
+    x.describe("cancel", "Bekor qilish")
+    x.command("start", start)
+    x.command("new", again)
+    x.command("cancel", cancel)
+    x.step("name", name)
+    x.step("age", age)
+    x.step("phone", phone)
+    x.step("confirm", fn(c: bot.Ctx[State], _: Form) -> Result[void] { return c.reply("Tugmalardan birini bosing.") })
+    x.press("save", save)
+    x.press("again", again)
+    x.otherwise(fn(c: bot.Ctx[State]) -> Result[void] { return c.reply("Boshlash: /start") })
+    return ok(x)
+}
+
+fn main() -> Result[void] { return build(bot.new(open(env.get_or("DATABASE_URL", "sqlite:registration.db"))?)?)?.run() }
+
+test "ro'yxatdan o'tish" {
+    var t = test.chat(build(bot.offline(open("sqlite::memory:").unwrap())).unwrap())
+    t.send("/start").unwrap()
+    t.send("Ali").unwrap()
+    t.send("yigirma").unwrap()
+    assert(t.text().contains("son bilan"))
+    t.send("20").unwrap()
+    t.send_with({"contact": {"phone_number": "+1", "first_name": "Vali", "user_id": 8}}).unwrap()
+    assert(t.text() == "O'zingizning raqamingiz kerak.")
+    t.send_with({"contact": {"phone_number": "+998", "first_name": "Ali", "user_id": 7}}).unwrap()
+    assert(t.text() == "Ali, 20 yosh, +998. To'g'rimi?")
+    t.press("To'g'ri").unwrap()
+    assert(t.text() == "Ro'yxatdan o'tdingiz, Ali!")
+    t.send("/start").unwrap()
+    assert(t.text().starts_with("Ali, siz"))
+}
+
+test "bekor qilish" {
+    var t = test.chat(build(bot.offline(open("sqlite::memory:").unwrap())).unwrap())
+    t.send("/start").unwrap()
+    t.send("/cancel").unwrap()
+    t.send("Ali").unwrap()
+    assert(t.text() == "Boshlash: /start")
+}

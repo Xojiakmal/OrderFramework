@@ -1,0 +1,135 @@
+// Do'kon: sahifalangan ro'yxat, savat va buyurtma. Buyurtma sotuvchiga ham yuboriladi.
+// Ishga tushirish: BOT_TOKEN=... ADMIN=telegram_raqamingiz raven examples/shop/main.rv
+import json
+import order/api
+import order/bot
+import order/env
+import order/menu
+import order/test
+import sql
+
+struct Product { id: int, name: str, price: int }
+struct Line { id: int, name: str, price: int, count: int }
+struct Pick { id: int }
+
+// `admin` 0: sotuvchi belgilanmagan.
+struct State { db: sql.Db, admin: int }
+
+fn open(url: str, admin: int) -> Result[State] {
+    let db = sql.open(url)?
+    db.exec("create table if not exists products (id int primary key, name varchar(200) not null, price int not null)", [])?
+    db.exec("create table if not exists carts (chat bigint not null, product int not null, count int not null, primary key (chat, product))", [])?
+    let have: List[Product] = db.select("select id, name, price from products", [])?
+    if have.len == 0 {
+        for i, name in ["Non", "Sut", "Tuxum", "Guruch", "Choy", "Shakar", "Asal"] {
+            db.exec("insert into products (id, name, price) values (?, ?, ?)", [i + 1, name, (i + 1) * 4000])?
+        }
+    }
+    return ok(State(db: db, admin: admin))
+}
+
+fn list(c: bot.Ctx[State], at: int) -> Result[menu.Menu] {
+    let all: List[Product] = c.state.db.select("select id, name, price from products order by id", [])?
+    let p = menu.page(all.len, 5, at)
+    var m = menu.inline()
+    for x in all.slice(p.from, p.to) {
+        m.button("{x.name}, {x.price} so'm", "add", Pick(id: x.id))
+        m.row()
+    }
+    m.pages("list", p)
+    m.row()
+    m.press("Savat", "cart")
+    return ok(m)
+}
+
+fn start(c: bot.Ctx[State]) -> Result[void] { return c.reply_with("Nima olasiz?", list(c, 0)?) }
+
+fn turn(c: bot.Ctx[State], t: menu.Turn) -> Result[void] { return c.edit_with("Nima olasiz?", list(c, t.page)?) }
+
+fn add(c: bot.Ctx[State], p: Pick) -> Result[void] {
+    let found: List[Product] = c.state.db.select("select id, name, price from products where id = ?", [p.id])?
+    if found.len == 0 { return c.answer("Bu mahsulot endi yo'q") }
+    // Bitta chatning xabarlari tartib bilan ishlanadi, shuning uchun ikki qadam orasiga boshqasi kirmaydi.
+    if c.state.db.exec("update carts set count = count + 1 where chat = ? and product = ?", [c.chat, p.id])? == 0 {
+        c.state.db.exec("insert into carts (chat, product, count) values (?, ?, 1)", [c.chat, p.id])?
+    }
+    return c.answer("{found[0].name} savatga qo'shildi")
+}
+
+fn lines(c: bot.Ctx[State]) -> Result[List[Line]] {
+    return c.state.db.select("select p.id, p.name, p.price, c.count from carts c join products p on p.id = c.product where c.chat = ? order by p.id", [c.chat])
+}
+
+fn bill(xs: List[Line]) -> str {
+    var text = ""
+    var sum = 0
+    for x in xs {
+        text += "{x.name} x {x.count} = {x.price * x.count}\n"
+        sum += x.price * x.count
+    }
+    return "{text}Jami: {sum} so'm"
+}
+
+fn cart(c: bot.Ctx[State]) -> Result[void] {
+    let xs = lines(c)?
+    var m = menu.inline()
+    if xs.len > 0 {
+        m.press("Buyurtma berish", "buy")
+        m.press("Tozalash", "clear")
+        m.row()
+    }
+    m.button("Mahsulotlar", "list", menu.Turn(page: 0))
+    return c.edit_with(if xs.len == 0 { "Savat bo'sh." } else { bill(xs) }, m)
+}
+
+fn clear(c: bot.Ctx[State]) -> Result[void] {
+    c.state.db.exec("delete from carts where chat = ?", [c.chat])?
+    return cart(c)
+}
+
+fn buy(c: bot.Ctx[State]) -> Result[void] {
+    let xs = lines(c)?
+    if xs.len == 0 { return c.answer("Savat bo'sh") }
+    if c.state.admin != 0 {
+        let _ = c.api.send_message(api.SendMessage(chat_id: c.state.admin, text: "Buyurtma: {c.name} ({c.user})\n{bill(xs)}"))?
+    }
+    c.state.db.exec("delete from carts where chat = ?", [c.chat])?
+    return c.edit("Buyurtma qabul qilindi.\n{bill(xs)}")
+}
+
+fn build(b: bot.Bot[State]) -> bot.Bot[State] {
+    var x = b
+    x.describe("start", "Mahsulotlar")
+    x.command("start", start)
+    x.button("list", turn)
+    x.button("add", add)
+    x.press("cart", cart)
+    x.press("clear", clear)
+    x.press("buy", buy)
+    return x
+}
+
+fn main() -> Result[void] {
+    let admin = env.get_or("ADMIN", "0").to_int().or_err("ADMIN: Telegram raqamingiz bo'lishi kerak")?
+    return build(bot.new(open(env.get_or("DATABASE_URL", "sqlite:shop.db"), admin)?)?).run()
+}
+
+test "xarid" {
+    var t = test.chat(build(bot.offline(open("sqlite::memory:", 99).unwrap())))
+    t.send("/start").unwrap()
+    t.press("Non, 4000 so'm").unwrap()
+    assert(t.text() == "Non savatga qo'shildi")
+    t.press("Non, 4000 so'm").unwrap()
+    t.press("Sut, 8000 so'm").unwrap()
+    t.press("Savat").unwrap()
+    assert(t.text() == "Non x 2 = 8000\nSut x 1 = 8000\nJami: 16000 so'm")
+    t.press("Buyurtma berish").unwrap()
+    assert(t.calls[0].body.get("chat_id") == json.Json.int(99))
+    assert(t.text().starts_with("Buyurtma qabul qilindi."))
+}
+
+test "yo'q mahsulot" {
+    var t = test.chat(build(bot.offline(open("sqlite::memory:", 0).unwrap())))
+    t.press_data("add:77").unwrap()
+    assert(t.text() == "Bu mahsulot endi yo'q")
+}

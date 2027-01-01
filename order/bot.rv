@@ -5,6 +5,7 @@ import crypto
 import json
 import order/api
 import order/client
+import order/env
 import order/i18n
 import order/jobs
 import order/menu
@@ -154,12 +155,11 @@ struct Bot[S] {
     _wrong: str = ""
 }
 
-// Token `BOT_TOKEN` muhit o'zgaruvchisidan olinadi. `state` hamma handler'ga beriladi: baza, sozlamalar.
+// Token `BOT_TOKEN` dan olinadi: muhit o'zgaruvchisi yoki `.env` fayli. `state` hamma handler'ga beriladi: baza, sozlamalar.
 fn new[S](state: S) -> Result[Bot[S]] {
-    let token = os.env("BOT_TOKEN").or_else("").trim()
-    if token == "" { return err("BOT_TOKEN yo'q: tokenni @BotFather beradi") }
+    let token = env.get("BOT_TOKEN").or_err("BOT_TOKEN yo'q: tokenni @BotFather beradi, `.env` fayliga yoziladi")?
     var c = client.Client(token: token)
-    match os.env("BOT_SERVER") {
+    match env.get("BOT_SERVER") {
         some(s) => { c.server = s }
         none => {}
     }
@@ -167,6 +167,9 @@ fn new[S](state: S) -> Result[Bot[S]] {
 }
 
 fn with[S](c: client.Client, state: S) -> Bot[S] { return Bot(api: api.Api(client: c), state: state, me: Me(), _store: _memory(), _jobs: jobs.Jobs()) }
+
+// Tokensiz bot: testlar uchun, `test.chat(...)` ga beriladi.
+fn offline[S](state: S) -> Bot[S] { return with(client.Client(token: ""), state) }
 
 // `with` ichida `state` parametri modul nomini yopadi.
 fn _memory() -> state.Store { return state.memory() }

@@ -2,3 +2,7 @@ __pycache__/
 bench/mock/mock
 node_modules/
 .venv/
+.env
+*.db
+*.db-shm
+*.db-wal

@@ -1,0 +1,46 @@
+// Bot. Ishga tushirish: `raven main.rv`, testlar: `raven test main.rv`.
+import order/bot
+import order/menu
+import order/test
+
+struct Like { count: int }
+
+fn start(c: bot.Ctx[int]) -> Result[void] {
+    return c.reply_with("Salom, {c.name}! Menga biror narsa yozing.", likes(0))
+}
+
+fn likes(n: int) -> menu.Menu {
+    var m = menu.inline()
+    m.button("👍 {n}", "like", Like(count: n))
+    return m
+}
+
+fn like(c: bot.Ctx[int], l: Like) -> Result[void] { return c.edit_with("Rahmat!", likes(l.count + 1)) }
+
+fn echo(c: bot.Ctx[int]) -> Result[void] { return c.reply("Siz yozdingiz: {c.text}") }
+
+// `bot.new(0)`: 0 o'rniga hamma handler'ga kerak narsa beriladi, masalan baza (`c.state`).
+fn add(b: bot.Bot[int]) -> bot.Bot[int] {
+    var x = b
+    x.command("start", start)
+    x.describe("start", "Boshlash")
+    x.button("like", like)
+    x.on("text", echo)
+    return x
+}
+
+fn main() -> Result[void] { return add(bot.new(0)?).run() }
+
+test "salom va tugma" {
+    var t = test.chat(add(bot.offline(0)))
+    t.send("/start").unwrap()
+    assert(t.text() == "Salom, Ali! Menga biror narsa yozing.")
+    t.press("👍 0").unwrap()
+    assert(t.buttons() == ["👍 1"])
+}
+
+test "matnni qaytaradi" {
+    var t = test.chat(add(bot.offline(0)))
+    t.send("olma").unwrap()
+    assert(t.text() == "Siz yozdingiz: olma")
+}

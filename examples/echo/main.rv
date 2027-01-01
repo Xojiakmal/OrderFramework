@@ -1,0 +1,10 @@
+// Eng kichik bot: yozganingizni qaytaradi.
+// Ishga tushirish: BOT_TOKEN=... raven examples/echo/main.rv
+import order/bot
+
+fn main() -> Result[void] {
+    var b = bot.new(0)?
+    b.command("start", fn(c: bot.Ctx[int]) -> Result[void] { return c.reply("Salom, {c.name}!") })
+    b.on("text", fn(c: bot.Ctx[int]) -> Result[void] { return c.reply(c.text) })
+    return b.run()
+}
