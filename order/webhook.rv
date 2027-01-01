@@ -1,0 +1,42 @@
+// Mustaqil webhook serveri. Bot boshqa `web` yoki Astra ilovasi ichida yashasa, bu modul kerak emas: `b.hook()` yetadi.
+//
+// TLS yo'q: nginx yoki Caddy orqasida ishlaydi.
+import order/bot
+import os
+import web
+
+// `url`: Telegram ko'radigan to'liq manzil ("https://bot.sayt.uz/tg"), `listen`: shu kompyuterdagi "127.0.0.1:8080".
+// SIGTERM yoki Ctrl+C da boshlangan ishlar tugatilib qaytadi.
+fn run[S](b: bot.Bot[S], url: str, listen: str) -> Result[void] {
+    let at = listen.split(":")
+    let port = at[at.len - 1].to_int().or_err("`{listen}`: manzil \"127.0.0.1:8080\" ko'rinishida bo'ladi")?
+    let hook = b.hook()
+    var app = web.app(hook)
+    if at.len > 1 { app.host = at.slice(0, at.len - 1).join(":").replace("[", "").replace("]", "") }
+    app.workers = 8
+    app.log = false
+    app.post(_path(url)?, _receive)
+    // Avval port ochiladi: Telegram birinchi xabarni darhol yuborishi mumkin.
+    app.start(port)?
+    match b.start(hook, url) {
+        ok() => {}
+        err(e) => {
+            app.close()
+            return err(e)
+        }
+    }
+    let done = hook.wait()
+    app.close()
+    return done
+}
+
+fn _receive(r: web.Req, hook: bot.Hook) -> Result[web.Reply] { return web.text(hook.receive(r.headers, r.body), "") }
+
+fn _path(url: str) -> Result[str] {
+    let rest = url.split_once("://").or_err("webhook manzili to'liq yoziladi: https://bot.sayt.uz/tg")?[1]
+    let path = match rest.split_once("/") {
+        some(p) => "/" + p[1].split("?")[0]
+        none => "/"
+    }
+    return ok(path)
+}

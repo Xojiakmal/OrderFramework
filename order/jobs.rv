@@ -268,7 +268,7 @@ fn run_casts(j: Jobs, c: client.Client, rate: int, closed: Channel[bool]) {
     // Har bir xabar qaysi chatgacha yetgani: yuborilganlari qayta o'qilmaydi.
     var at: Map[int, int] = {}
     var failed = 0
-    while not os.stopping() {
+    while not c.stopping() {
         var sent = 0
         var wait = false
         match _round(j, if failed > 0 { 1 } else { page }, &at) {
@@ -276,7 +276,7 @@ fn run_casts(j: Jobs, c: client.Client, rate: int, closed: Channel[bool]) {
                 let gap = 1.0 / float(page)
                 var slot = os.clock()
                 for s in list {
-                    if os.stopping() { break }
+                    if c.stopping() { break }
                     os.sleep(max(0.0, slot - os.clock()))
                     slot = max(slot, os.clock() - gap) + gap
                     // Javobi kelmaganlar uchun yangi oqim: sekin tarmoqda ham tezlik saqlanadi.
@@ -292,7 +292,7 @@ fn run_casts(j: Jobs, c: client.Client, rate: int, closed: Channel[bool]) {
                     work.send(s)
                     sent += 1
                 }
-                if list.len == 0 { client.pause(1.0) } else if wait { at = {} } else {
+                if list.len == 0 { c.pause(1.0) } else if wait { at = {} } else {
                     os.sleep(max(0.0, slot - os.clock()))
                 }
             }
@@ -308,7 +308,7 @@ fn run_casts(j: Jobs, c: client.Client, rate: int, closed: Channel[bool]) {
         if wait {
             at = {}
             failed += 1
-            client.pause(min(30.0, pow(2.0, float(min(failed, 6))) / 2.0))
+            c.pause(min(30.0, pow(2.0, float(min(failed, 6))) / 2.0))
         } else {
             failed = 0
         }

@@ -1,5 +1,5 @@
 """Botni soxta Telegram serverida sinaydi: python3 tests/live/run.py [nom...]. Har sinov o'z serverida, hammasi parallel."""
-import json, os, random, signal, socket, subprocess, sys, tempfile, time, urllib.request
+import json, os, random, shutil, signal, socket, subprocess, sys, tempfile, time, urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -25,19 +25,25 @@ def until(what, seconds=15):
 class Live:
     """Bitta server va bitta bot."""
 
-    def __init__(self, d, fails=(), **env):
+    def __init__(self, d, fails=(), app="bot", hook=None, **env):
         self.port = free_port()
+        self.site = f"http://127.0.0.1:{free_port()}"
+        if hook is None:
+            hook = app != "bot"
+        at = self.site.split("//")[1]
+        env = {"PORT": at.split(":")[1], "LISTEN": at, **({"HOOK": f"{self.site}/tg"} if hook else {}), **env}
+        self.dir = tempfile.TemporaryDirectory()
         self.mock = subprocess.Popen([f"{d}/mock", "-addr", f"127.0.0.1:{self.port}"])
         until(lambda: socket.socket().connect_ex(("127.0.0.1", self.port)) == 0)
         for f in fails:
             self.fail(**f)
         self.err = tempfile.TemporaryFile()
-        self.cmd = [f"{d}/bot"]
+        self.cmd = [f"{d}/{app}"]
         self.env = {**os.environ, "BOT_TOKEN": TOKEN, "BOT_SERVER": f"http://127.0.0.1:{self.port}", "ASAN_OPTIONS": "detect_leaks=0", **env}
         self.start()
 
     def start(self):
-        self.bot = subprocess.Popen(self.cmd, env=self.env, stderr=self.err)
+        self.bot = subprocess.Popen(self.cmd, env=self.env, stderr=self.err, stdout=subprocess.DEVNULL, cwd=self.dir.name)
 
     def http(self, path, body=None):
         data = None if body is None else json.dumps(body).encode()
@@ -50,6 +56,17 @@ class Live:
     def say(self, chat, text):
         who = {"id": chat, "is_bot": False, "first_name": "Ali"}
         return int(self.http("push", {"message": {"message_id": 1, "date": 1, "chat": {"id": chat, "type": "private"}, "from": who, "text": text}}))
+
+    def post(self, body, secret=None):
+        """Webhook manziliga Telegram o'rniga yozadi, javob kodini qaytaradi."""
+        h = {"Content-Type": "application/json"}
+        if secret is not None:
+            h["X-Telegram-Bot-Api-Secret-Token"] = secret
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f"{self.site}/tg", body.encode(), h), timeout=10) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            return e.code
 
     def log(self, method="sendMessage"):
         return [c for c in json.loads(self.http("log")) or [] if c["method"] == method]
@@ -299,6 +316,114 @@ def test_offline(d):
         assert "failed: 0" in got and "waiting: 0" in got, got
 
 
+def hooked(d, app):
+    """Webhook: tartib, maxfiy token, takror, buzilgan so'rov va SIGTERM."""
+    with Live(d, app=app, hook=True, TICK="1", DB=f"sqlite:{d}/{app}.db") as t:
+        t.say(1, "kut 0.5")
+        t.say(1, "keyingi")
+        t.say(2, "tez")
+        until(lambda: len(t.texts(1)) + len(t.texts(2)) == 3)
+        assert [x for x in t.texts() if x != "tik"] == ["tez", "kut 0.5", "keyingi"], t.texts()
+        want = {c: [f"kut {0.002 * (i % 3)} {i}" for i in range(20)] for c in range(10, 40)}
+        for i in range(20):
+            for c in want:
+                t.say(c, want[c][i])
+        until(lambda: sum(len(t.texts(c)) for c in want) == 600)
+        for c in want:
+            assert t.texts(c) == want[c], (c, t.texts(c))
+        setup = t.log("setWebhook")[0]["body"]
+        assert setup["url"] == f"{t.site}/tg" and "message" in setup["allowed_updates"], setup
+        key = setup["secret_token"]
+        assert len(key) >= 32 and key.isalnum(), key
+        who = {"id": 50, "is_bot": False, "first_name": "Ali"}
+        one = json.dumps({"update_id": 777, "message": {"message_id": 1, "date": 1, "chat": {"id": 50, "type": "private"}, "from": who, "text": "bir"}})
+        assert [t.post(one), t.post(one, "x" + key[1:]), t.post(one, "")] == [401] * 3
+        assert [t.post(one, key), t.post(one, key)] == [200, 200]
+        assert [t.post(x, key) for x in ("", "salom", "{", "[]", "{}", '{"update_id":5}', one[:60])] == [400] * 7
+        if app != "bot":
+            assert urllib.request.urlopen(t.site, timeout=5).read() == b"sayt"
+        until(lambda: "tik" in t.texts(9))
+        assert t.texts(50) == ["bir"], t.texts(50)
+        for i in range(3):
+            t.say(60, f"kut 0.3 {i}")
+        until(lambda: t.texts(60))
+        begin = time.time()
+        assert t.stop() == 0, t.stderr()
+        assert time.time() - begin < 3
+        assert t.texts(60) == [f"kut 0.3 {i}" for i in range(3)], t.texts(60)
+        assert not t.log("deleteWebhook")
+
+
+def test_hook(d):
+    hooked(d, "bot")
+
+
+def test_web(d):
+    hooked(d, "site")
+
+
+def test_astra(d):
+    hooked(d, "astra")
+
+
+def test_web_polling(d):
+    """Manzil berilmasa, ilova ichidagi bot polling bilan ishlaydi; sayt yopilgach bot ham to'xtaydi."""
+    with Live(d, app="site", hook=False) as t:
+        t.say(1, "a")
+        t.say(1, "kut 0.5")
+        until(lambda: len(t.texts()) == 1)
+        assert t.stop() == 0
+        assert t.texts() == ["a", "kut 0.5"], t.texts()
+        assert t.log("deleteWebhook")
+
+
+def test_hook_full(d):
+    """Navbat to'lsa 503 qaytadi, Telegram qayta yuboradi va hech narsa yo'qolmaydi."""
+    with Live(d, hook=True, WORKERS="1", QUEUE="100") as t:
+        until(lambda: t.log("setWebhook"))
+        key = t.log("setWebhook")[0]["body"]["secret_token"]
+
+        def one(i):
+            m = {"message_id": 1, "date": 1, "chat": {"id": i, "type": "private"}, "from": {"id": i, "is_bot": False, "first_name": "A"}, "text": "kut 0.02"}
+            return t.post(json.dumps({"update_id": 5000 + i, "message": m}), key)
+        with ThreadPoolExecutor(8) as pool:
+            got = list(pool.map(one, range(1, 301)))
+        assert set(got) == {200, 503} and 100 <= got.count(200) < 300, {c: got.count(c) for c in got}
+        for i, code in enumerate(got, 1):
+            while code != 200:
+                time.sleep(0.02)
+                code = one(i)
+        until(lambda: len(t.texts()) == 300, 20)
+        assert sorted(c["body"]["chat_id"] for c in t.log()) == list(range(1, 301))
+
+
+def test_hook_restart(d):
+    """SIGTERM va qayta yonish paytida kelgan xabarlar yo'qolmaydi va takrorlanmaydi."""
+    with Live(d, hook=True) as t:
+        until(lambda: t.log("setWebhook"))
+        n = 0
+        for turn in range(3):
+            for _ in range(40):
+                t.say(n % 7 + 1, f"kut 0.01 {n}")
+                n += 1
+            assert t.stop() == 0, t.stderr()
+            for _ in range(20):
+                t.say(n % 7 + 1, f"kut 0.01 {n}")
+                n += 1
+            t.start()
+        until(lambda: len(t.texts()) >= n)
+        time.sleep(0.3)
+        for c in range(1, 8):
+            assert t.texts(c) == [f"kut 0.01 {i}" for i in range(n) if i % 7 + 1 == c], t.texts(c)
+
+
+def test_hook_refused(d):
+    """Telegram manzilni qabul qilmasa, sababi bilan to'xtaydi."""
+    with Live(d, [dict(method="setWebhook", code=400, text="Bad Request: bad webhook: HTTPS url must be provided")], hook=True) as t:
+        assert t.bot.wait(5) == 1
+        assert "bad webhook" in t.stderr(), t.stderr()
+
+
 def test_file(d):
     with Live(d) as t:
         t.say(5, "fayl")
@@ -315,8 +440,20 @@ def main():
         san = ["--sanitize"] if os.environ.get("SANITIZE") else []
         builds = [
             subprocess.Popen(["go", "build", "-o", f"{d}/mock", "."], cwd=f"{ROOT}/bench/mock"),
-            subprocess.Popen([RAVEN, "build", *san, "tests/live/bot.rv", "-o", f"{d}/bot"], cwd=ROOT),
         ]
+        builds += [subprocess.Popen([RAVEN, "build", *san, f"tests/live/{x}.rv", "-o", f"{d}/{x}"], cwd=ROOT) for x in ("bot", "site")]
+        # Astra shu repo'da yo'q: yonidagi papkadan vaqtinchalik loyihaga ulanadi.
+        astra = os.environ.get("ASTRA", f"{os.path.dirname(ROOT)}/AstraFramework")
+        if os.path.isdir(f"{astra}/astra"):
+            os.makedirs(f"{d}/project/vendor")
+            os.symlink(f"{astra}/astra", f"{d}/project/vendor/astra")
+            os.symlink(f"{ROOT}/order", f"{d}/project/vendor/order")
+            for x in ("astra", "parts"):
+                shutil.copy(f"{ROOT}/tests/live/{x}.rv", f"{d}/project/")
+            builds.append(subprocess.Popen([RAVEN, "build", *san, "astra.rv", "-o", f"{d}/astra"], cwd=f"{d}/project"))
+        elif "astra" in names:
+            names.remove("astra")
+            print("? live astra: o'tkazib yuborildi, AstraFramework topilmadi (ASTRA=/yo'l)")
         if any([b.wait() for b in builds]):
             return 1
 

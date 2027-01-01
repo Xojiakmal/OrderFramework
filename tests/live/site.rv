@@ -1,0 +1,19 @@
+// Bot `web` ilovasi ichida: HOOK bo'sh bo'lsa polling.
+import order/bot
+import os
+import parts
+import web
+
+struct State { hook: bot.Hook }
+
+fn main() -> Result[void] {
+    let b = parts.build()?
+    let hook = b.hook()
+    var app = web.app(State(hook: hook))
+    app.log = false
+    app.get("/", fn(r: web.Req, s: State) -> Result[web.Reply] { return web.text(200, "sayt") })
+    app.post("/tg", fn(r: web.Req, s: State) -> Result[web.Reply] { return web.text(s.hook.receive(r.headers, r.body), "") })
+    b.start(hook, os.env("HOOK").or_else(""))?
+    app.run(os.env("PORT").or_else("").to_int().or_else(0))?
+    return hook.stop()
+}

@@ -10,6 +10,9 @@
 //	cut: javobsiz uziladi
 //
 // /ctl/offset GET: bot tasdiqlagan eng katta offset
+// /ctl/hook   GET: webhook javob kodlari, {"200": 5, "503": 1, "0": ulanmadi}
+//
+// setWebhook qilinsa, yangilanishlar o'sha manzilga boradi: bitta chatniki navbat bilan, 2xx bo'lmasa qayta.
 package main
 
 import (
@@ -70,7 +73,68 @@ var (
 	done    = make(chan struct{})
 	last    sync.Map
 	delay   time.Duration
+	hookURL string
+	hookKey string
+	lanes   = map[int][]update{}
+	codes   = map[int]int{}
+	hooks   = &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: 40}}
+	slots   = make(chan struct{}, 40)
 )
+
+// Navbatdagilarni webhook yo'laklariga o'tkazadi. `mu` band bo'lishi kerak.
+func deliver() {
+	if hookURL == "" {
+		return
+	}
+	for _, u := range queue {
+		var b struct {
+			Message struct {
+				Chat struct{ ID int }
+			}
+		}
+		json.Unmarshal(u.body, &b)
+		chat := b.Message.Chat.ID
+		lanes[chat] = append(lanes[chat], u)
+		if len(lanes[chat]) == 1 {
+			go lane(chat)
+		}
+	}
+	queue = nil
+}
+
+func lane(chat int) {
+	for {
+		mu.Lock()
+		u, to, key := lanes[chat][0], hookURL, hookKey
+		mu.Unlock()
+		code := 0
+		slots <- struct{}{}
+		r, _ := http.NewRequest("POST", to, bytes.NewReader(u.body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-Telegram-Bot-Api-Secret-Token", key)
+		if a, err := hooks.Do(r); err == nil {
+			io.Copy(io.Discard, a.Body)
+			a.Body.Close()
+			code = a.StatusCode
+		}
+		<-slots
+		mu.Lock()
+		codes[code]++
+		good := code >= 200 && code < 300
+		if good {
+			lanes[chat] = lanes[chat][1:]
+			if len(lanes[chat]) == 0 {
+				delete(lanes, chat)
+				mu.Unlock()
+				return
+			}
+		}
+		mu.Unlock()
+		if !good {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+}
 
 func push(body map[string]any) int {
 	id := nextID
@@ -217,6 +281,13 @@ func bot(w http.ResponseWriter, r *http.Request) {
 		getUpdates(w, r, p)
 	case "getme":
 		result(w, `{"id":1,"is_bot":true,"first_name":"Mock","username":"mock_bot","can_join_groups":true,"can_read_all_group_messages":false,"supports_guest_queries":false,"supports_inline_queries":false,"needs_inline_query_location":false,"can_connect_to_business":false,"has_main_web_app":false,"has_topics_enabled":false,"has_topic_sidebar":false,"allows_users_to_create_topics":false,"can_manage_bots":false,"supports_join_request_queries":false}`)
+	case "setwebhook", "deletewebhook":
+		mu.Lock()
+		hookURL, _ = p["url"].(string)
+		hookKey, _ = p["secret_token"].(string)
+		deliver()
+		mu.Unlock()
+		result(w, "true")
 	case "getwebhookinfo":
 		result(w, `{"url":"","has_custom_certificate":false,"pending_update_count":0}`)
 	case "sendmessage":
@@ -293,6 +364,7 @@ func main() {
 		}
 		mu.Lock()
 		id := push(body)
+		deliver()
 		close(wake)
 		wake = make(chan struct{})
 		mu.Unlock()
@@ -302,6 +374,12 @@ func main() {
 		mu.Lock()
 		defer mu.Unlock()
 		b, _ := json.Marshal(calls)
+		w.Write(b)
+	})
+	m.HandleFunc("/ctl/hook", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		b, _ := json.Marshal(codes)
 		w.Write(b)
 	})
 	m.HandleFunc("/ctl/fail", func(w http.ResponseWriter, r *http.Request) {

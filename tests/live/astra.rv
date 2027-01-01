@@ -1,0 +1,20 @@
+// Bot Astra ilovasi ichida. Faqat `serve` da yonadi, `migrate` va boshqa buyruqlarda emas.
+import astra/app
+import os
+import parts
+import web
+
+fn main() -> Result[void] {
+    let b = parts.build()?
+    let hook = b.hook()
+    var a = app.new()?
+    a.log = false
+    a.page("/", fn(c: app.Ctx) -> Result[web.Reply] { return web.text(200, "sayt") })
+    a.route("POST", "/tg", fn(c: app.Ctx) -> Result[web.Reply] { return web.text(hook.receive(c.req.headers, c.req.body), "") })
+    a.command("serve", "sayt va bot", fn(a: app.App, _: List[str]) -> Result[void] {
+        b.start(hook, os.env("HOOK").or_else(""))?
+        a.serve()?
+        return hook.stop()
+    })
+    return a.run()
+}

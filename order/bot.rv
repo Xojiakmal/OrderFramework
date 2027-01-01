@@ -1,6 +1,7 @@
-// Bot: yangilanishlarni oladi, kerakli funksiyaga beradi, xatolarni ushlaydi.
+// Bot: yangilanishlarni polling yoki webhook orqali oladi, kerakli funksiyaga beradi, xatolarni ushlaydi.
 //
 // Bitta chatning xabarlari doim tartib bilan, har xil chatlarniki parallel ishlanadi.
+import crypto
 import json
 import order/api
 import order/client
@@ -839,7 +840,7 @@ fn escape(text: str) -> str { return text.replace("&", "&amp;").replace("<", "&l
 
 // ---- Polling ----
 
-enum Event { jobs(List[Job]), due(Job), done(int), stop, fatal(str) }
+enum Event { jobs(List[Job]), hook(Job), due(Job), done(int, bool), stop, fatal(str) }
 
 struct Poll { offset: int, limit: int, timeout: int, allowed_updates: List[str] }
 
@@ -866,9 +867,115 @@ fn Bot[S].run(self) -> Result[void] {
     order_small_pages()
     var b = self
     b._prepare()?
-    b.api.client.run("deleteWebhook", json.encode({"drop_pending_updates": b.skip_old}))?
+    b._poll_mode()?
     _log("@{b.me.username} ishlayapti")
-    return b._loop()
+    return b._loop(b.hook(), false)
+}
+
+fn Bot[S]._poll_mode(self) -> Result[void] { return self.api.client.run("deleteWebhook", json.encode({"drop_pending_updates": self.skip_old})) }
+
+// ---- Webhook va boshqa ilovaga ulash ----
+
+// Botning veb-ilovadagi uchi: `web` holatida yoki handler ichida saqlash mumkin.
+struct Hook {
+    _secret: str
+    _events: Channel[Event]
+    // Navbatdagi bo'sh joylar.
+    _room: Channel[bool]
+    // Bot to'xtagach natijasi: bo'sh yoki xato matni.
+    _end: Channel[str]
+    _begun: Channel[bool]
+}
+
+// Hali hech narsa boshlanmaydi: avval yo'l qo'shiladi, keyin `b.start(hook, url)` chaqiriladi.
+fn Bot[S].hook(self) -> Hook {
+    return Hook(
+        // Tokendan hosil qilinadi: dastur qayta yonayotganda eskisi ham, yangisi ham qabul qiladi.
+        _secret: crypto.hmac(self.api.client.token, "order webhook"),
+        _events: channel(max(1, self.workers) + 4),
+        _room: channel(max(100, self.queue)),
+        _end: channel(1),
+        _begun: channel(1)
+    )
+}
+
+// Botni orqa fonda ishga tushiradi va qaytadi. `url`: Telegram yangilanishlarni yuboradigan HTTPS manzil.
+// Bo'sh bo'lsa, polling ishlaydi: o'z kompyuteringizda sinash uchun. Dastur oxirida `hook.stop()` chaqiriladi.
+fn Bot[S].start(self, hook: Hook, url: str) -> Result[void] {
+    if hook._begun.try_recv().is_some() {
+        hook._begun.send(true)
+        return err("bu `hook` bilan bot allaqachon boshlangan")
+    }
+    order_small_pages()
+    var b = self
+    b._prepare()?
+    if url == "" { b._poll_mode()? } else {
+        b.api.client.run("setWebhook", json.encode(SetHook(url: url, secret_token: hook._secret, allowed_updates: b._allowed(), drop_pending_updates: b.skip_old)))?
+        // Joylar ochilguncha `receive` 503 beradi.
+        for _ in 0..max(100, b.queue) { hook._room.send(true) }
+    }
+    hook._begun.send(true)
+    spawn _background(b, hook, url != "")
+    _log("@{b.me.username} ishlayapti")
+    return ok()
+}
+
+struct SetHook { url: str, secret_token: str, allowed_updates: List[str], drop_pending_updates: bool }
+
+fn _background[S](b: Bot[S], hook: Hook, pushed: bool) {
+    match b._loop(hook, pushed) {
+        ok() => { hook._end.send("") }
+        err(e) => {
+            _log(e.message)
+            hook._end.send(e.message)
+        }
+    }
+}
+
+// Telegram yuborgan so'rovni navbatga qo'yadi va HTTP javob kodini qaytaradi, handler tugashini kutmaydi.
+// 200: olindi, 401: maxfiy token noto'g'ri, 400: yangilanish emas, 503: navbat to'la yoki bot to'xtagan (Telegram qayta yuboradi).
+fn Hook.receive(self, headers: Map[str, str], body: str) -> int {
+    var given = ""
+    for k, v in headers {
+        if k.lower() == "x-telegram-bot-api-secret-token" { given = v }
+    }
+    if not crypto.equal(given, self._secret) { return 401 }
+    let start = body.find("\{").or_else(-1)
+    if start < 0 { return 400 }
+    var at = start
+    match _job(body, &at) {
+        some(j) => {
+            if j.id == 0 or j.kind == "" { return 400 }
+            if self._room.try_recv().is_none() { return 503 }
+            self._events.send(Event.hook(j))
+            return 200
+        }
+        none => { return 400 }
+    }
+}
+
+// Yangi xabar olinmaydi, boshlanganlari tugatiladi. `app.run` qaytgach chaqiriladi.
+fn Hook.stop(self) -> Result[void] {
+    if self._begun.try_recv().is_none() { return ok() }
+    self._begun.send(true)
+    let why = match self._end.try_recv() {
+        some(x) => x
+        none => self._finish()
+    }
+    self._end.send(why)
+    return if why == "" { ok() } else { err(why) }
+}
+
+// Dastur to'xtatilguncha (SIGTERM, Ctrl+C) kutadi.
+fn Hook.wait(self) -> Result[void] {
+    let why = self._end.recv().or_else("")
+    self._end.send(why)
+    return if why == "" { ok() } else { err(why) }
+}
+
+fn Hook._finish(self) -> str {
+    self._events.send(Event.stop)
+    return self._end.recv().or_else("")
 }
 
 fn Bot[S]._prepare(inout self) -> Result[void] {
@@ -893,19 +1000,24 @@ fn Bot[S]._prepare(inout self) -> Result[void] {
 
 fn Bot[S]._get_me(self) -> Result[Me] { return self.api.client.call("getMe", "\{\}") }
 
-fn Bot[S]._loop(self) -> Result[void] {
+// `pushed`: yangilanishlar polling bilan emas, `hook.receive` orqali keladi.
+fn Bot[S]._loop(self, hook: Hook, pushed: bool) -> Result[void] {
     let most = max(1, self.workers)
     let cap = max(100, self.queue)
     // Kutayotgan ishlar bundan oshmaydi, shuning uchun `work.send` hech qachon to'xtamaydi.
     let work: Channel[Job] = channel(cap + 100 + DUE + self._timers.len)
-    let events: Channel[Event] = channel(most + 4)
+    let events = hook._events
     let more: Channel[bool] = channel(1)
-    spawn _poller(self.api.client, self.poll, self._allowed(), events, more)
-    spawn _watch(events)
-    if self._tasks.len > 0 { spawn _clock(self._jobs, self._timers, events) }
+    let flag: Channel[bool] = channel(1)
+    var b = self
+    b.api.client = b.api.client.with_stop(flag)
+    let c = b.api.client
+    if not pushed { spawn _poller(c, self.poll, self._allowed(), events, more) }
+    spawn _watch(c, events)
+    if self._tasks.len > 0 { spawn _clock(c, self._jobs, self._timers, events) }
     let closed: Channel[bool] = channel(1)
     let casts = self._jobs.given
-    if casts { spawn jobs.run_casts(self._jobs, self.api.client, self.rate, closed) }
+    if casts { spawn jobs.run_casts(self._jobs, c, self.rate, closed) }
 
     // Band chatlar va ularning navbatda turgan xabarlari.
     var busy: Map[int, List[Job]] = {}
@@ -916,7 +1028,14 @@ fn Bot[S]._loop(self) -> Result[void] {
     var hungry = false
     var stopping = false
     var fatal = ""
-    while not (stopping and pending == 0) {
+    // To'xtashda yig'ib olingan joylar: hammasi qaytsa, `receive` ichida hech kim qolmagan.
+    let all = if pushed { max(100, self.queue) } else { 0 }
+    var held = 0
+    var told = false
+    // Telegram javobni olmay qolsa, o'sha yangilanishni yana yuboradi: oxirgi bir necha mingtasi esda turadi.
+    var seen: Map[int, bool] = {}
+    var older: Map[int, bool] = {}
+    while not (stopping and pending == 0 and held == all) {
         match events.recv().unwrap() {
             jobs(batch) => {
                 // To'xtash boshlangan: bular tasdiqlanmaydi, Telegram keyin yana beradi.
@@ -932,11 +1051,33 @@ fn Bot[S]._loop(self) -> Result[void] {
                     running += 1
                     if running > opened and opened < most {
                         opened += 1
-                        spawn _worker(self, work, events)
+                        spawn _worker(b, work, events)
                     }
                     work.send(j)
                 }
                 hungry = true
+            }
+            hook(j) => {
+                if seen.has(j.id) or older.has(j.id) {
+                    if stopping { held += 1 } else { hook._room.send(true) }
+                    continue
+                }
+                seen[j.id] = true
+                if seen.len >= 5000 {
+                    older = seen
+                    seen = {}
+                }
+                // To'xtashda ham ishlanadi: Telegram'ga "olindi" deyilgan.
+                pending += 1
+                if busy.has(j.key) { busy[j.key].push(j) } else {
+                    busy[j.key] = []
+                    running += 1
+                    if running > opened and opened < most {
+                        opened += 1
+                        spawn _worker(b, work, events)
+                    }
+                    work.send(j)
+                }
             }
             due(j) => {
                 // To'xtashda bazada qoladi va keyingi safar bajariladi.
@@ -947,13 +1088,16 @@ fn Bot[S]._loop(self) -> Result[void] {
                     running += 1
                     if running > opened and opened < most {
                         opened += 1
-                        spawn _worker(self, work, events)
+                        spawn _worker(b, work, events)
                     }
                     work.send(j)
                 }
             }
-            done(key) => {
+            done(key, update) => {
                 pending -= 1
+                if pushed and update {
+                    if stopping { held += 1 } else { hook._room.send(true) }
+                }
                 if busy[key].len > 0 {
                     work.send(busy[key].remove(0))
                 } else {
@@ -967,17 +1111,25 @@ fn Bot[S]._loop(self) -> Result[void] {
                 fatal = why
             }
         }
+        if stopping {
+            if not told {
+                told = true
+                flag.send(true)
+            }
+            while hook._room.try_recv().is_some() { held += 1 }
+        }
         if hungry and pending < cap and not stopping {
             hungry = false
             more.send(true)
         }
     }
     work.close()
+    more.close()
     if fatal != "" { return err(fatal) }
     if casts { let _ = closed.recv() }
     // Ishlangan xabarlar tasdiqlanadi, aks holda keyingi safar yana keladi.
     if offset > 0 {
-        let _ = self.api.client.poll("getUpdates", json.encode({"offset": offset, "limit": 1, "timeout": 0}), 5.0)
+        let _ = c.poll("getUpdates", json.encode({"offset": offset, "limit": 1, "timeout": 0}), 5.0)
     }
     _log("to'xtadi")
     return ok()
@@ -986,8 +1138,9 @@ fn Bot[S]._loop(self) -> Result[void] {
 fn _worker[S](b: Bot[S], jobs: Channel[Job], events: Channel[Event]) {
     while some(j) = jobs.recv() {
         let key = j.key
+        let update = j.due.is_none()
         let _ = b._work(j)
-        events.send(Event.done(key))
+        events.send(Event.done(key, update))
     }
 }
 
@@ -1004,17 +1157,17 @@ fn _due(r: jobs.Row, back: Channel[bool]) -> Job {
 // `key`: jadval ishlari hech bir chatga tegishli emas.
 fn _tick(name: str, i: int, back: Channel[bool]) -> Job { return Job(id: 0, kind: "timer", body: "\{\}", text: "\{\}", part: Part(), key: -4000000000000000000 - i, due: some(Due(id: 0, name: name, data: "", back: back))) }
 
-fn _clock(j: jobs.Jobs, timers: List[jobs.Timer], events: Channel[Event]) {
+fn _clock(c: client.Client, j: jobs.Jobs, timers: List[jobs.Timer], events: Channel[Event]) {
     let boot = random.range(1, 9000000000000000)
     let room: Channel[bool] = channel(DUE)
     for _ in 0..DUE { room.send(true) }
     var idle: List[Channel[bool]] = []
     for _ in timers {
-        let c: Channel[bool] = channel(1)
-        c.send(true)
-        idle.push(c)
+        let free: Channel[bool] = channel(1)
+        free.send(true)
+        idle.push(free)
     }
-    while not os.stopping() {
+    while not c.stopping() {
         for i in 0..timers.len {
             if idle[i].try_recv().is_none() { continue }
             match j.ring(timers[i]) {
@@ -1037,7 +1190,7 @@ fn _clock(j: jobs.Jobs, timers: List[jobs.Timer], events: Channel[Event]) {
             }
         }
         for _ in 0..free { room.send(true) }
-        client.pause(if free == 0 { 0.05 } else { 0.5 })
+        c.pause(if free == 0 { 0.05 } else { 0.5 })
     }
 }
 
@@ -1062,15 +1215,16 @@ fn Bot[S].run_due(self) -> Result[void] {
     return self._jobs.drain(self.api.client)
 }
 
-fn _watch(events: Channel[Event]) {
-    while not os.stopping() { os.sleep(0.1) }
-    events.send(Event.stop)
+fn _watch(c: client.Client, events: Channel[Event]) {
+    while not c.stopping() { os.sleep(0.1) }
+    // Bot o'zi to'xtagan bo'lsa, buni endi hech kim o'qimaydi.
+    if os.stopping() { events.send(Event.stop) }
 }
 
 fn _poller(c: client.Client, wait: int, allowed: List[str], events: Channel[Event], more: Channel[bool]) {
     var offset = 0
     var failed = 0
-    while not os.stopping() {
+    while not c.stopping() {
         let body = json.encode(Poll(offset: offset, limit: 100, timeout: wait, allowed_updates: allowed))
         match _fetch(c, body, float(wait + 15)) {
             ok(batch) => {
@@ -1082,14 +1236,14 @@ fn _poller(c: client.Client, wait: int, allowed: List[str], events: Channel[Even
                 if more.recv().is_none() { return }
             }
             err(e) => {
-                if os.stopping() { return }
+                if c.stopping() { return }
                 if e.code == 401 or e.code == 404 {
                     events.send(Event.fatal("token bekor qilingan: {e.message}"))
                     return
                 }
                 if e.code == 409 { _log("shu token bilan boshqa bot ham ishlayapti, bittasini to'xtating: {e.message}") } else if failed == 0 { _log(e.message) }
                 failed += 1
-                client.pause(min(30.0, pow(2.0, float(min(failed, 6))) / 2.0))
+                c.pause(min(30.0, pow(2.0, float(min(failed, 6))) / 2.0))
             }
         }
     }

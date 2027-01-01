@@ -38,6 +38,28 @@ struct Client {
     max_wait: int = 60
     _files: Map[str, File] = {}
     _fake: Option[Fake] = none
+    // Bot to'xtayotganda ichida bitta qiymat turadi.
+    _stop: Option[Channel[bool]] = none
+}
+
+// `flag` ga qiymat yozilsa, kutayotgan so'rovlar ham to'xtaydi.
+fn Client.with_stop(self, flag: Channel[bool]) -> Client {
+    var c = self
+    c._stop = some(flag)
+    return c
+}
+
+// Dastur yoki shu bot to'xtayaptimi.
+fn Client.stopping(self) -> bool {
+    if os.stopping() { return true }
+    match self._stop {
+        some(flag) => {
+            if flag.try_recv().is_none() { return false }
+            flag.send(true)
+            return true
+        }
+        none => { return false }
+    }
 }
 
 // Metodga biriktirilgan fayl `attach://nom` bilan ko'rsatiladi.
@@ -112,18 +134,18 @@ fn Client._send(self, method: str, body: str, timeout: float) -> Result[str] {
             none => 0
         }
         // Faqat 429 qayta yuboriladi: Telegram bunday so'rovni bajarmagan. Uzilgan so'rov esa bajarilgan bo'lishi mumkin.
-        if r.status != 429 or left == 0 or wait > self.max_wait or os.stopping() {
+        if r.status != 429 or left == 0 or wait > self.max_wait or self.stopping() {
             return err(Error(message: "{method}: {bad.description}", code: if bad.error_code == 0 { r.status } else { bad.error_code }))
         }
         left -= 1
-        pause(float(max(wait, 1)))
+        self.pause(float(max(wait, 1)))
     }
 }
 
-// `os.sleep` kabi, lekin dastur to'xtatilsa darhol uyg'onadi.
-fn pause(seconds: float) {
+// `os.sleep` kabi, lekin bot to'xtatilsa darhol uyg'onadi.
+fn Client.pause(self, seconds: float) {
     let until = os.clock() + seconds
-    while not os.stopping() {
+    while not self.stopping() {
         let left = until - os.clock()
         if left <= 0.0 { return }
         os.sleep(min(left, 0.2))
